@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(soulcalibur_recomp VERSION 0.3.0 LANGUAGES C CXX)
+project(soulcalibur_recomp VERSION 0.3.1 LANGUAGES C CXX)
 
 # Soulcalibur (Dreamcast, USA) as a native PC port, built with dreamcomp.
 # dreamcomp is the `dreamcomp/` submodule; a local checkout elsewhere can be used instead with
