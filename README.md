@@ -1,3 +1,5 @@
+<p align="right"><b>Castellano</b> | <a href="README.en.md">English</a></p>
+
 <p align="center"><img src="docs/portada.jpg" width="100%" alt="SoulCalibur VR"></p>
 
 # SoulCaliVR
@@ -11,11 +13,6 @@ nativo de la versión USA. SoulCaliVR parte de él y añade la versión europea 
 El código del juego se recompila de SH-4 a C++ con
 [dreamcomp](https://github.com/danielgomesvieira2000/dreamcomp), y los gráficos, el sonido y el
 lector de la Dreamcast funcionan alrededor como código nativo.
-
-*English: based on [soulcalibur-recomp](https://github.com/danielgomesvieira2000/soulcalibur-recomp) by Daniel Gomes Vieira. A native PC and PCVR (OpenXR) port of Soulcalibur (Dreamcast, Europe), by static
-recompilation. You need your own disc image, T1401D V1.001. The game and the launcher speak English
-too: Ajustes > General > Idioma, and `language = "English"` in `soulcalibur_eu.toml`. VR controls:
-[picture in English](docs/controls-vr-en.png).*
 
 **Descarga:** [Releases](../../releases).
 
