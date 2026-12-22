@@ -2,10 +2,12 @@
 // The golden values were computed independently, in Python with the reference xxhash package,
 // from the byte layout docs/TEXTURE-PACKS.md specifies; if one changes, every pack made so far
 // stops matching, so the fix is a new scheme version, never a new golden value.
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "dream/render/png.h"
@@ -308,4 +310,97 @@ TEST_CASE("texture pack: dump, then load the dump back as a pack") {
     std::string error;
     CHECK_FALSE(missing.open_pack(dir.path / "no-such-dir", &error));
     CHECK_FALSE(error.empty());
+}
+
+// The names Flycast gives textures. The values were computed in Python from Flycast's
+// ComputeHash() (core/rend/TexCache.cpp), not with this code.
+TEST_CASE("flycast names: hashes") {
+    CHECK(xxh32("", 0) == 0x02CC5D05u);
+    CHECK(xxh32("abc", 3) == 0x32D153FFu);
+
+    const auto vram = pattern_vram(0x1000, 8192);
+    const auto pal = test_palette();
+    const auto names = [&](u32 tcw, u32 tsp) {
+        FlycastHashes h;
+        REQUIRE(flycast_hashes(tcw, info_for(tcw, tsp), vram.data(), vram.size(), pal.data(), h));
+        return h;
+    };
+    const u32 k8 = make_tsp(0, 0);
+    CHECK(names(make_tcw(0x1000, 1), k8).current == 0xCF5CE261u);
+    CHECK(names(make_tcw(0x1000, 1, true, false, true), k8).current == 0x547721D9u);
+    CHECK(names(make_tcw(0x1000, 5, true, false, false, 3), k8).current == 0x982AE2F2u);
+    const FlycastHashes vq = names(make_tcw(0x1000, 1, true, true), make_tsp(1, 1));
+    CHECK(vq.current == 0x53117347u);
+    CHECK(vq.old_vq == 0xB64919E3u);
+    CHECK(vq.oldest == 0xFE4919E3u);
+
+    // Past the end of video memory there is nothing to name.
+    FlycastHashes none;
+    const u32 out = make_tcw(static_cast<u32>(vram.size()) - 8, 1);
+    CHECK_FALSE(flycast_hashes(out, info_for(out, k8), vram.data(), vram.size(), pal.data(), none));
+}
+
+TEST_CASE("flycast names: files") {
+    u32 h = 0;
+    CHECK(parse_flycast_file_name("10007772.jpg", h));
+    CHECK(h == 0x10007772u);
+    CHECK(parse_flycast_file_name("AbC.PNG", h));  // Flycast drops leading zeros
+    CHECK(h == 0xABCu);
+    CHECK(parse_flycast_file_name("1.jpeg", h));
+    CHECK_FALSE(parse_flycast_file_name("readme.png", h));
+    CHECK_FALSE(parse_flycast_file_name("123456789.png", h));
+    CHECK_FALSE(parse_flycast_file_name("12345678.dds", h));
+    CHECK_FALSE(parse_flycast_file_name(".png", h));
+    CHECK_FALSE(parse_flycast_file_name("64x64_565_9f1c03be5a7d2e41.png", h));
+}
+
+TEST_CASE("flycast pack: bottom-up images, decoded in the background") {
+    TempDir dir("dreamcomp_flycast_pack_test");
+    std::vector<u32> file(8 * 8), upright(8 * 8);
+    for (u32 y = 0; y < 8; ++y)
+        for (u32 x = 0; x < 8; ++x) {
+            file[y * 8 + x] = 0xFF000000u | (y * 8 + x);
+            upright[(7 - y) * 8 + x] = file[y * 8 + x];
+        }
+    REQUIRE(png::write_file(dir.path / "abc.png", file.data(), 8, 8));
+    if (FILE* f = std::fopen((dir.path / "bad.jpg").string().c_str(), "wb")) {
+        std::fputs("not a jpeg", f);
+        std::fclose(f);
+    }
+    CHECK(TextureReplacer::count_pack(dir.path) == 2);
+    CHECK(TextureReplacer::count_pack(dir.path / "no-such-dir") == 0);
+
+    const TextureInfo t = info_for(make_tcw(0x1000, 1), make_tsp(0, 0));
+    TextureReplacer pack;
+    pack.background = true;
+    REQUIRE(pack.open_pack(dir.path));
+    CHECK(pack.flycast_size() == 2);
+    CHECK_FALSE(pack.has_own());
+    FlycastHashes h;
+    CHECK(pack.locate(h) == -1);
+    h.current = 0x123;
+    h.oldest = 0xABC;  // found by its oldest name
+    const int good = pack.locate(h);
+    REQUIRE(good >= 0);
+    h.current = 0xBAD;
+    const int bad = pack.locate(h);
+    REQUIRE(bad >= 0);
+    REQUIRE(bad != good);
+
+    bool waiting = false;
+    CHECK(pack.image(good, t, waiting) == nullptr);
+    CHECK(waiting);
+    CHECK_FALSE(pack.settled(good));
+    CHECK(pack.image(bad, t, waiting) == nullptr);
+    for (int i = 0; i < 5000 && !(pack.settled(good) && pack.settled(bad)); ++i) {
+        pack.collect(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const png::Image* img = pack.image(good, t, waiting);
+    CHECK_FALSE(waiting);
+    REQUIRE(img != nullptr);
+    CHECK(img->pixels == upright);
+    CHECK(pack.image(bad, t, waiting) == nullptr);
+    CHECK_FALSE(waiting);
+    CHECK(pack.replace_failed == 1);
 }

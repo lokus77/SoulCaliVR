@@ -312,8 +312,16 @@
          "<b>Original</b> es la salida de la propia consola: su mezcla es fuerte y los golpes m\xC3\xA1s fuertes saturan, lo que se oye como chasquidos.<br/><br/><b>Suavizados</b> redondea esos picos con suavidad. Todo lo que queda por debajo no cambia."},
         {"Texture pack",
          "Pack de texturas"},
-        {"Replaces the game's textures with the PNG files in<br/>",
-         "Sustituye las texturas del juego por los archivos PNG de<br/>"},
+        {"Replaces the game's textures with the files in<br/>",
+         "Sustituye las texturas del juego por los archivos de<br/>"},
+        {"No textures found there.",
+         "No hay ninguna textura ah\xC3\xAD."},
+        {" textures found.",
+         " texturas encontradas."},
+        {"Packs made for the Flycast emulator work too. Takes effect the next "
+                           "time the game starts.",
+         "Tambi\xC3\xA9n sirven los packs del emulador Flycast. Se aplica la pr\xC3\xB3xima vez que "
+         "arranque el juego."},
         {"Open texture folder",
          "Abrir carpeta de texturas"},
         {"Open",

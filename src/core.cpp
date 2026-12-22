@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -71,6 +72,59 @@ std::string version_line() {
         v += std::string("  \xC2\xB7  ") + g_port->title +
              (port_version_ref().empty() ? std::string() : " " + port_version_ref());
     return v;
+}
+
+// The log (docs/FRONTEND.md, "The log"). A double-clicked game has a console window of its own,
+// or none, and what it prints is lost when it closes: then everything goes to `log.txt` beside
+// the settings instead, the previous run's kept as `log-prev.txt`. Started from a terminal, or
+// with its output already sent somewhere, nothing changes. The setting `log = false` turns it
+// off; DREAMCOMP_LOG=1 forces it, for tests.
+void open_log(const std::filesystem::path& config_dir, bool double_clicked) {
+    const char* env = std::getenv("DREAMCOMP_LOG");
+    const bool forced = env && *env && *env != '0';
+    if (!forced && (!double_clicked || !g_settings.get_bool("log", true)))
+        return;
+#ifdef _WIN32
+    if (!forced) {
+        const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        const DWORD kind = out && out != INVALID_HANDLE_VALUE ? GetFileType(out) : FILE_TYPE_UNKNOWN;
+        if (kind == FILE_TYPE_DISK || kind == FILE_TYPE_PIPE)
+            return;
+        DWORD ids[2];
+        if (GetConsoleProcessList(ids, 2) > 1)
+            return;  // someone else's terminal
+    }
+#else
+    if (!forced)
+        return;
+#endif
+    std::error_code ec;
+    std::filesystem::create_directories(config_dir, ec);
+    const auto file = config_dir / "log.txt", previous = config_dir / "log-prev.txt";
+    std::filesystem::remove(previous, ec);
+    std::filesystem::rename(file, previous, ec);
+    {
+        std::FILE* probe = std::fopen(file.string().c_str(), "w");
+        if (!probe)
+            return;  // a folder that cannot be written: keep the console
+        std::fclose(probe);
+    }
+    std::printf("log: %s\n", file.string().c_str());
+    std::fflush(stdout);
+    // Appending, both streams share the file without writing over each other; unbuffered, a crash
+    // loses nothing.
+    if (!std::freopen(file.string().c_str(), "a", stdout) ||
+        !std::freopen(file.string().c_str(), "a", stderr))
+        return;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::string line = version_line();
+    for (std::size_t at; (at = line.find("\xC2\xB7")) != std::string::npos;) line.replace(at, 2, "-");
+    const std::time_t now = std::time(nullptr);
+    char when[32] = "";
+    if (const std::tm* tm = std::localtime(&now))
+        std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", tm);
+    std::printf("%s\nstarted %s\n", line.c_str(), when);
 }
 
 std::filesystem::path exe_dir(const std::string& argv0) {
@@ -255,6 +309,7 @@ public:
         if (file.empty())
             file = default_config_dir(id) / "settings.ini";
         g_settings.load(file);
+        open_log(file.parent_path(), bare);
         // Controls live beside the settings (the launcher reads and writes the same file).
         if (!has_flag(args, "--bindings")) {
             args.push_back("--bindings");

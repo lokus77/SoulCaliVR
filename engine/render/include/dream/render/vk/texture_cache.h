@@ -107,6 +107,8 @@ private:
         HostBuffer staging;
         TextureInfo info;
         std::uint64_t last_frame = 0;
+        std::size_t bytes = 0;   // of a replacement image on the GPU, its smaller levels included
+        int waiting_for = -1;    // a pack file still being decoded; the original shows meanwhile
     };
     // Per hardware key: what the key needs to know before the texture is decoded (dreamcomp).
     struct Meta {
@@ -134,13 +136,18 @@ private:
     VkDeviceSize stage_used_ = 0;
 
     void free_entry(Entry& e);
-    VkSampler sampler_for(std::uint32_t tsp, bool tiled);
+    // `replaced`: for a pack image, which blends between its smaller levels and leans to the
+    // larger one, so the detail the pack is there for is not filtered away.
+    VkSampler sampler_for(std::uint32_t tsp, bool tiled, bool replaced = false);
     // `width` x `height` is the image uploaded, which for a pack replacement is not the guest's
     // size; `entry.info` keeps the guest's, which is what invalidation needs.
+    // `make_mips` (dreamcomp): the GPU makes the smaller levels from the image. A pack's textures
+    // are many times the guest's size and shimmer at a distance without them.
     // `mips` (dreamcomp): the smaller levels of a mipmapped texture, each half the last.
     bool upload(VkCommandBuffer cmd, Entry& entry, const std::vector<std::uint32_t>& pixels,
                 std::uint32_t width, std::uint32_t height,
-                const std::vector<std::vector<std::uint32_t>>* mips = nullptr);
+                const std::vector<std::vector<std::uint32_t>>* mips = nullptr,
+                bool make_mips = false);
     // True when the texture's bytes overlap a region the renderer has written a frame into: a
     // render to texture, whose content changes every frame and is never dumped or replaced.
     bool rendered_into(const TextureInfo& info) const;
@@ -154,6 +161,9 @@ private:
     const std::uint8_t* vram_ = nullptr;
     std::size_t vram_size_ = 0;
     std::uint32_t palette_[1024]{};
+    std::uint32_t palette_ram_[1024]{};  // as the guest wrote it: Flycast's pack names hash this
+    std::size_t replaced_bytes_ = 0;     // of replacement images alive on the GPU
+    std::size_t replaced_budget_ = std::size_t{1} << 30;
     std::string error_;
     TextureReplacer replacer_;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> written_ranges_;

@@ -1,11 +1,13 @@
 # Texture packs
 
 A dreamcomp port can write out every texture the game uses, and load replacements for any of them
-from a directory of PNG files. Both work in the windowed renderer only (`--window`, which a
+from a directory of PNG files. Packs made for the **Flycast** emulator load as they are (below).
+Both work in the windowed renderer only (`--window`, which a
 double-clicked port always uses).
 
 The code: `engine/render/src/texture_pack.cpp` (identity, dump, pack index),
-`engine/render/src/png.cpp` (PNG encoder and decoder), `engine/render/src/vk/texture_cache.cpp`
+`engine/render/src/png.cpp` (PNG encoder and decoder), `engine/render/src/image_file.cpp` (JPEG and
+PNG of Flycast packs, through stb_image), `engine/render/src/vk/texture_cache.cpp`
 (where both are consulted), `src/core.cpp` (settings). Tests:
 `engine/render/tests/test_texture_pack.cpp`, `engine/render/tests/test_png.cpp`.
 
@@ -70,9 +72,27 @@ wins over the settings.
 `~/.config/dreamcomp/<port>/` on Linux, or wherever `--settings FILE` points.
 
 The pack directory is indexed once at start (the log says how many files and how long it took);
-the run never looks at the file system per texture afterwards. Each replacement PNG is decoded the
-first time its texture is needed and kept in memory (up to 1 GB of decoded images), so the game
-dropping its texture cache (a palette change) does not reload anything from disk.
+the run never looks at the file system per texture afterwards. Each replacement is decoded by a
+worker thread the first time its texture is needed, and the original shows until it is ready.
+Decoded images are kept in memory up to 1 GB, the ones used longest ago dropped first. The Mods tab
+says how many usable files the folder has, so a pack with the wrong names is not mistaken for one
+that works.
+
+### Flycast packs
+
+Put the files of the pack (`10007772.jpg`, `1003aef4.png`...) in the pack directory; sub-directories
+are fine, and files with dreamcomp names can sit beside them and win. The name is up to 8 hex digits,
+Flycast's own hash of the texture, worked out here the same way (`flycast_hashes`, from Flycast's
+`ComputeHash()`): XXH32 with seed 7 of the top level's bytes (and the codebook, when compressed),
+XOR the XXH32 of the palette bank as the guest wrote it, XOR the top bits of the texture control
+word. Flycast's two older schemes are tried after it, as Flycast does. Its files are stored bottom row
+first. A JPEG has no transparency and is drawn opaque, also as in Flycast.
+
+A pack belongs to the release it was dumped from, and matches another release only where the art is
+byte for byte the same. Measured with the European Soulcalibur (T1401D) and a pack for the USA one
+(T1401N, 34,809 files), boot to the first fight: 193 of 404 distinct textures matched; both fighters
+seen, the stage and the portraits did; text, the lettering of the menus and most 64x64 tiles of the
+still backgrounds did not. Stride textures (video) are never matched.
 
 ## How it works
 
@@ -94,11 +114,13 @@ decoded texture drops a replaced one the same way, and the next use hashes the b
   memory (an existing engine limitation, `engine/docs/runtime-render.md`); when it re-decodes, the
   replacement follows the new hash.
 
-**Mipmaps.** The engine currently uploads only the top level of every texture (no mip chain), and
-a replacement is uploaded the same way: one level, sampled with the filter the game asked for. A
-4x replacement on a distant polygon can therefore shimmer exactly as an upscaled original would.
-Generating a chain for both is a renderer change for later; the hash already covers only the top
-level, so packs will not change when it happens.
+**Mipmaps.** The GPU makes the smaller levels of every replacement when it is uploaded, whether or
+not the original had any: pack images are several times the guest's size and would shimmer at a
+distance. They are blended between levels and biased half a level towards the larger one; without
+the bias the stage walls came out softer than the originals. The hash covers only the top level.
+
+**GPU memory.** Replacements may take a third of the GPU's memory, between 1 and 3 GB; past that the
+textures used longest ago are freed.
 
 ### Costs
 
@@ -176,9 +198,6 @@ r | g<<8 | b<<16 | a<<24), hashes to `967a9300f1a8c520`.
 - No pack manifest yet (`engine/docs/future-enhancements.md` §3 asks for one naming the scheme
   version); version 1 is implied. When a manifest arrives, a pack without one means version 1.
 - Animated palettes: one file per palette state (see above).
-- No mip chain for originals or replacements (see above).
-- Each cache entry keeps its upload staging buffer, so a 4x replacement costs its size in host
-  memory as well as on the GPU while it is resident.
-- Replacements are loaded synchronously the first time they are needed; a very large pack can
-  hitch on first sight of a new scene. An asynchronous preload is future work.
+- Nothing is loaded ahead of time: on first sight of a new scene the originals show for a moment
+  before the replacements take their place.
 - Render-to-texture targets are never dumped or replaced.

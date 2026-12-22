@@ -10,6 +10,7 @@ add_library(dream_render STATIC
   src/texture.cpp
   src/texture_pack.cpp
   src/png.cpp
+  src/image_file.cpp
   src/framebuffer.cpp
   src/background.cpp
   src/fog.cpp
@@ -21,6 +22,9 @@ add_library(dream_render STATIC
   src/input_menu.cpp
 )
 target_include_directories(dream_render PUBLIC include)
+target_include_directories(dream_render SYSTEM PRIVATE ${DREAM_ROOT}/third_party/stb)
+find_package(Threads REQUIRED)
+target_link_libraries(dream_render PUBLIC Threads::Threads)
 target_link_libraries(dream_render PUBLIC dream::runtime)
 dream_target_defaults(dream_render)
 add_library(dream::render ALIAS dream_render)

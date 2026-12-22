@@ -3,8 +3,12 @@
 // it, so version 1 is frozen.
 #include "dream/render/texture_pack.h"
 
+#include "dream/render/image_file.h"
+
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <utility>
 #include <cstring>
 
 namespace dream::render {
@@ -113,6 +117,86 @@ std::uint64_t xxh64(const void* data, std::size_t size, std::uint64_t seed) {
     h *= kP3;
     h ^= h >> 32;
     return h;
+}
+
+std::uint32_t xxh32(const void* data, std::size_t size, std::uint32_t seed) {
+    constexpr u32 k1 = 2654435761u, k2 = 2246822519u, k3 = 3266489917u, k4 = 668265263u,
+                  k5 = 374761393u;
+    const auto rot = [](u32 v, int n) { return (v << n) | (v >> (32 - n)); };
+    const u8* p = static_cast<const u8*>(data);
+    const u8* const end = p + size;
+    u32 h;
+    if (size >= 16) {
+        u32 v[4] = {seed + k1 + k2, seed + k2, seed, seed - k1};
+        for (; p + 16 <= end; p += 16)
+            for (int i = 0; i < 4; ++i) v[i] = rot(v[i] + read32(p + i * 4) * k2, 13) * k1;
+        h = rot(v[0], 1) + rot(v[1], 7) + rot(v[2], 12) + rot(v[3], 18);
+    } else {
+        h = seed + k5;
+    }
+    h += static_cast<u32>(size);
+    for (; p + 4 <= end; p += 4) h = rot(h + read32(p) * k3, 17) * k4;
+    for (; p < end; ++p) h = rot(h + *p * k5, 11) * k1;
+    h ^= h >> 15;
+    h *= k2;
+    h ^= h >> 13;
+    h *= k3;
+    h ^= h >> 16;
+    return h;
+}
+
+bool flycast_hashes(std::uint32_t tcw, const TextureInfo& info, const std::uint8_t* vram,
+                    std::size_t vram_size, const std::uint32_t* palette_ram, FlycastHashes& out) {
+    constexpr u32 kSeed = 7, kCodebook = 256u * 8u;
+    out = FlycastHashes{};
+    if (!vram || info.format == PixelFormat::Reserved || (info.stride && !info.twiddled))
+        return false;
+    const u32 w = info.width, h = info.height;
+    const u32 bpp = info.format == PixelFormat::Palette4   ? 4u
+                    : info.format == PixelFormat::Palette8 ? 8u
+                                                           : 16u;
+    // Flycast clears the bits the hardware ignores before it folds the control word in. Ours to
+    // match: bit 31 mipmapped, 30 VQ, 29-27 format, 26 scan order, 25 stride.
+    const bool mip = info.mipmapped && info.twiddled;
+    if (!info.indexed() && info.twiddled)
+        tcw &= ~((1u << 26) | (1u << 25));
+    if (!mip)
+        tcw &= ~(1u << 31);
+    const u32 kind = tcw & (info.indexed() ? 0xF8000000u : 0xFC000000u);
+
+    // The levels below the top one come first (Flycast's VQMipPoint and OtherMipPoint).
+    u32 below = 0;
+    if (mip)
+        for (u32 size = 1; size < w; size <<= 1) below += size * size;
+    u32 data = info.address, bytes;
+    if (info.vq) {
+        data += kCodebook + (mip ? below / 4u + 1u : 0u);
+        bytes = w * h / 4u;
+    } else {
+        data += mip ? (below + 3u) * bpp / 8u : 0u;
+        bytes = w * h * bpp / 8u;
+    }
+    if (static_cast<std::size_t>(data) + bytes > vram_size)
+        return false;
+    u32 palette = 0;
+    if (info.indexed()) {
+        if (!palette_ram)
+            return false;
+        const u32 entries = info.format == PixelFormat::Palette4 ? 16u : 256u;
+        palette = xxh32(palette_ram + info.palette_base, entries * 4u, kSeed);
+    }
+    if (info.vq) {
+        std::vector<u8> both(vram + info.address, vram + info.address + kCodebook);
+        both.insert(both.end(), vram + data, vram + data + bytes);
+        out.current = xxh32(both.data(), both.size(), kSeed) ^ palette ^ kind;
+        // Flycast's first scheme got the size of compressed textures wrong; packs still use it.
+        out.oldest = xxh32(vram + data - kCodebook, w * h / 8u, kSeed) ^ palette;
+        out.old_vq = out.oldest ^ kind;
+    } else {
+        out.oldest = xxh32(vram + data, bytes, kSeed) ^ palette;
+        out.current = out.oldest ^ kind;
+    }
+    return true;
 }
 
 std::vector<std::uint8_t> texture_hash_input(const TextureInfo& info, const std::uint8_t* vram,
@@ -242,26 +326,91 @@ bool parse_texture_file_name(const std::string& name, std::uint64_t& hash) {
     return true;
 }
 
-bool TextureReplacer::open_pack(const std::filesystem::path& dir, std::string* error) {
+bool parse_flycast_file_name(const std::string& name, std::uint32_t& hash) {
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0 || dot > 8)
+        return false;
+    std::string ext = name.substr(dot + 1);
+    for (char& c : ext) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    if (ext != "png" && ext != "jpg" && ext != "jpeg")
+        return false;
+    u32 v = 0;
+    for (std::size_t i = 0; i < dot; ++i) {
+        const char c = name[i];
+        u32 d;
+        if (c >= '0' && c <= '9')
+            d = static_cast<u32>(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = static_cast<u32>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = static_cast<u32>(c - 'A' + 10);
+        else
+            return false;
+        v = (v << 4) | d;
+    }
+    hash = v;
+    return true;
+}
+
+namespace {
+
+// Calls `own(hash, path)` or `flycast(hash, path)` for every pack file under `dir`.
+template <class Own, class Flycast>
+std::error_code walk_pack(const std::filesystem::path& dir, Own own, Flycast flycast) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) {
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec))
+            continue;
+        std::string name;
+        for (const auto c : it->path().filename().native())  // names of another script never match
+            name.push_back(c > 0 && c < 128 ? static_cast<char>(c) : '?');
+        u64 hash;
+        std::uint32_t short_hash;
+        if (parse_texture_file_name(name, hash))
+            own(hash, it->path());
+        else if (parse_flycast_file_name(name, short_hash))
+            flycast(short_hash, it->path());
+    }
+    return ec;
+}
+
+}  // namespace
+
+TextureReplacer::~TextureReplacer() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+        jobs_.clear();
+    }
+    wake_.notify_all();
+    for (auto& t : workers_) t.join();
+}
+
+bool TextureReplacer::open_pack(const std::filesystem::path& dir, std::string* error) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
         if (error)
             *error = "not a directory: " + dir.string();
         return false;
     }
     std::size_t duplicates = 0;
-    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec),
-         end;
-         !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec))
-            continue;
-        u64 hash;
-        if (!parse_texture_file_name(it->path().filename().string(), hash))
-            continue;
-        if (!index_.emplace(hash, it->path()).second)
+    const auto add = [&](auto& index, auto hash, const std::filesystem::path& path, bool flycast) {
+        if (!index.emplace(hash, static_cast<int>(files_.size())).second) {
             ++duplicates;  // the first one found wins
-    }
+            return;
+        }
+        File f;
+        f.path = path;
+        f.flycast = flycast;
+        files_.push_back(std::move(f));
+    };
+    ec = walk_pack(
+        dir, [&](u64 hash, const auto& path) { add(index_, hash, path, false); },
+        [&](std::uint32_t hash, const auto& path) { add(flycast_, hash, path, true); });
     if (ec) {
         if (error)
             *error = "cannot read " + dir.string() + ": " + ec.message();
@@ -271,6 +420,14 @@ bool TextureReplacer::open_pack(const std::filesystem::path& dir, std::string* e
         std::fprintf(stderr, "texture pack: %zu files repeat a hash already in the pack; ignored\n",
                      duplicates);
     return true;
+}
+
+std::size_t TextureReplacer::count_pack(const std::filesystem::path& dir) {
+    std::size_t n = 0;
+    std::error_code ec;
+    if (std::filesystem::is_directory(dir, ec))
+        walk_pack(dir, [&](u64, const auto&) { ++n; }, [&](std::uint32_t, const auto&) { ++n; });
+    return n;
 }
 
 bool TextureReplacer::set_dump_dir(const std::filesystem::path& dir, std::string* error) {
@@ -292,43 +449,133 @@ bool TextureReplacer::set_dump_dir(const std::filesystem::path& dir, std::string
     return true;
 }
 
-const png::Image* TextureReplacer::find(const TextureInfo& info, std::uint64_t hash) {
-    const auto where = index_.find(hash);
-    if (where == index_.end())
-        return nullptr;
-    if (auto it = loaded_.find(hash); it != loaded_.end())
-        return it->second->failed ? nullptr : &it->second->image;
+int TextureReplacer::locate(std::uint64_t hash) const {
+    const auto it = index_.find(hash);
+    return it == index_.end() ? -1 : it->second;
+}
 
-    const auto t0 = std::chrono::steady_clock::now();
-    auto slot = std::make_unique<Loaded>();
-    std::string error;
-    if (!png::read_file(where->second, slot->image, &error)) {
-        std::fprintf(stderr, "texture pack: %s: %s\n", where->second.string().c_str(),
-                     error.c_str());
-        ++replace_failed;
-        slot->failed = true;
-        slot->image = png::Image{};
-        loaded_.emplace(hash, std::move(slot));
-        load_ms += ms_since(t0);
-        return nullptr;
+int TextureReplacer::locate(const FlycastHashes& hashes) const {
+    for (const std::uint32_t h : {hashes.current, hashes.old_vq, hashes.oldest}) {
+        if (h == 0)
+            continue;
+        if (const auto it = flycast_.find(h); it != flycast_.end())
+            return it->second;
     }
-    load_ms += ms_since(t0);
-    const png::Image& img = slot->image;
+    return -1;
+}
+
+TextureReplacer::Done TextureReplacer::decode(int file, const std::filesystem::path& path,
+                                              bool flycast) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Done d;
+    d.file = file;
+    d.ok = flycast ? read_image_file(path, true, d.image, &d.error)
+                   : png::read_file(path, d.image, &d.error);
+    d.ms = ms_since(t0);
+    return d;
+}
+
+void TextureReplacer::settle(Done&& done) {
+    File& f = files_[static_cast<std::size_t>(done.file)];
+    load_ms += done.ms;
+    if (!done.ok) {
+        std::fprintf(stderr, "texture pack: %s: %s\n", f.path.string().c_str(), done.error.c_str());
+        ++replace_failed;
+        f.state = State::Failed;
+        return;
+    }
+    f.image = std::move(done.image);
+    f.state = State::Ready;
+    f.used = ++clock_;
+    retained_bytes_ += f.image.pixels.size() * 4;
+    while (retained_bytes_ > retain_budget) {
+        File* oldest = nullptr;
+        for (File& o : files_)
+            if (&o != &f && o.state == State::Ready && (!oldest || o.used < oldest->used))
+                oldest = &o;
+        if (!oldest)
+            break;  // the one just loaded stays whatever its size: the caller is about to use it
+        retained_bytes_ -= oldest->image.pixels.size() * 4;
+        oldest->image = png::Image{};
+        oldest->state = State::Idle;
+    }
+}
+
+void TextureReplacer::work() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+        wake_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+        if (stop_)
+            return;
+        const Job job = std::move(jobs_.front());
+        jobs_.pop_front();
+        lock.unlock();
+        Done done = decode(job.file, job.path, job.flycast);
+        lock.lock();
+        done_.push_back(std::move(done));
+    }
+}
+
+const png::Image* TextureReplacer::image(int file, const TextureInfo& info, bool& waiting) {
+    waiting = false;
+    if (file < 0 || static_cast<std::size_t>(file) >= files_.size())
+        return nullptr;
+    File& f = files_[static_cast<std::size_t>(file)];
+    if (f.state == State::Idle && background) {
+        f.state = State::Queued;
+        if (workers_.empty()) {
+            const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 6u);
+            for (unsigned i = 0; i < n; ++i) workers_.emplace_back([this] { work(); });
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs_.push_back({file, f.path, f.flycast});
+        }
+        wake_.notify_one();
+    } else if (f.state == State::Idle) {
+        settle(decode(file, f.path, f.flycast));
+    }
+    waiting = f.state == State::Queued;
+    if (f.state != State::Ready)
+        return nullptr;
+    f.used = ++clock_;
     // A replacement may be any size, but a different shape stretches the art across the polygons.
-    if (static_cast<u64>(img.width) * info.height != static_cast<u64>(img.height) * info.width)
+    if (!f.shape_checked && static_cast<u64>(f.image.width) * info.height !=
+                                static_cast<u64>(f.image.height) * info.width)
         std::fprintf(stderr,
                      "texture pack: %s is %ux%u, the original is %ux%u; it will be stretched\n",
-                     where->second.filename().string().c_str(), img.width, img.height, info.width,
+                     f.path.filename().string().c_str(), f.image.width, f.image.height, info.width,
                      info.height);
-    const std::size_t bytes = img.pixels.size() * 4;
-    if (retained_bytes_ + bytes <= retain_budget) {
-        retained_bytes_ += bytes;
-        const png::Image* kept = &slot->image;
-        loaded_.emplace(hash, std::move(slot));
-        return kept;
+    f.shape_checked = true;
+    return &f.image;
+}
+
+const png::Image* TextureReplacer::find(const TextureInfo& info, std::uint64_t hash) {
+    const bool was = std::exchange(background, false);
+    bool waiting = false;
+    const png::Image* found = image(locate(hash), info, waiting);
+    background = was;
+    return found;
+}
+
+bool TextureReplacer::collect(std::size_t max_bytes) {
+    std::vector<Done> ready;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t bytes = 0;
+        while (!done_.empty() && bytes < max_bytes) {
+            bytes += done_.front().image.pixels.size() * 4;
+            ready.push_back(std::move(done_.front()));
+            done_.pop_front();
+        }
     }
-    scratch_ = std::move(slot->image);
-    return &scratch_;
+    for (Done& d : ready) settle(std::move(d));
+    return !ready.empty();
+}
+
+bool TextureReplacer::settled(int file) const {
+    return file < 0 || static_cast<std::size_t>(file) >= files_.size() ||
+           files_[static_cast<std::size_t>(file)].state != State::Queued;
 }
 
 void TextureReplacer::dump(const TextureInfo& info, std::uint64_t hash,

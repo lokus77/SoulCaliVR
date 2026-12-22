@@ -6,6 +6,7 @@
 | Flycast (portions, via dream-recomp) | `engine/runtime/src/aica/` and others | GPL-2.0 | flyinghead and contributors; see the engine's ADR 1 |
 | libchdr | `engine/third_party/libchdr` (submodule) | BSD-3-Clause | rtissera |
 | toml++ | `engine/third_party/tomlplusplus` | MIT | Mark Gillard |
+| stb_image 2.29 | `engine/third_party/stb` | MIT or public domain | Sean Barrett and contributors; JPEG and PNG of Flycast texture packs |
 | doctest | `engine/third_party/doctest` | MIT | engine tests only |
 | SDL3 | fetched to `.deps/`, not committed | zlib | libsdl.org; shipped as SDL3.dll in Windows packages |
 | OpenXR loader 1.1.65 | fetched to `.deps/`, not committed | Apache-2.0 | The Khronos Group; the PCVR mode; shipped as openxr_loader.dll in Windows packages, licence as `OpenXR-LICENSE.txt` |

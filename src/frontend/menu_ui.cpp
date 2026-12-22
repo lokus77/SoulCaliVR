@@ -14,6 +14,7 @@
 #include <unordered_map>
 
 #include "RmlUi_Platform_SDL.h"
+#include "dream/render/texture_pack.h"
 #include "dream/render/vk/window.h"
 #include "dreamcomp/port.h"
 #include "dreamcomp/settings.h"
@@ -1199,12 +1200,35 @@ std::string MenuUi::tab_sound() {
     return s;
 }
 
+// "34809 textures found", or that there are none: a pack whose files have other names is ignored,
+// and without this line that looks the same as a pack that works. Counted again only when the
+// folder changes, because the page is rebuilt on every key.
+std::string pack_status(const std::filesystem::path& dir) {
+    static std::filesystem::path counted;
+    static std::filesystem::file_time_type stamp;
+    static std::size_t n = 0;
+    std::error_code ec;
+    const auto now = std::filesystem::last_write_time(dir, ec);
+    if (ec)
+        return tr("No textures found there.");
+    if (counted != dir || stamp != now) {
+        n = dream::render::TextureReplacer::count_pack(dir);
+        counted = dir;
+        stamp = now;
+    }
+    return n ? std::to_string(n) + tr(" textures found.") : std::string(tr("No textures found there."));
+}
+
 std::string MenuUi::tab_mods() {
     std::string s;
     const std::string pack = draft_.get("texture_pack");
     const auto dir = texture_pack_dir(pack, config_dir_);
     s += row_onoff("texture_pack", tr("Texture pack"), texture_pack_on(pack),
-                    tr("Replaces the game's textures with the PNG files in<br/>") + esc(u8(dir)), false);
+                    tr("Replaces the game's textures with the files in<br/>") + esc(u8(dir)) +
+                        "<br/><br/>" + pack_status(dir) + "<br/><br/>" +
+                        tr("Packs made for the Flycast emulator work too. Takes effect the next "
+                           "time the game starts."),
+                    false);
     s += row_button("r-opentex", "open-textures", tr("Open texture folder"), tr("Open"),
                     tr("Opens ") + esc(u8(dir)) + tr(" (created if missing). Put a pack's files there."));
     s += row_onoff("dump_textures", tr("Dump textures"), draft_.get_bool("dump_textures", false),
@@ -1738,12 +1762,25 @@ void MenuUi::ProcessEvent(Rml::Event& ev) {
 void MenuUi::navigate(Rml::Element* focus, Rml::Input::KeyIdentifier key) {
     Rml::Element* region = region_of(focus);
     if (modal_open_) {
-        // Only the dialog's buttons, left and right.
-        if (key == Rml::Input::KI_LEFT || key == Rml::Input::KI_RIGHT)
-            if (Rml::Element* t = nav_search(doc_->GetElementById("modal"), focus, key)) {
-                t->Focus(true);
-                redraw_ = true;
-            }
+        // Only the dialog's buttons, in order: they sit side by side or one above the other
+        // depending on the length of the words, so any direction steps to the next or the last.
+        Rml::ElementList buttons;
+        doc_->QuerySelectorAll(buttons, "#modal .focusable");
+        if (buttons.empty())
+            return;
+        const bool back = key == Rml::Input::KI_LEFT || key == Rml::Input::KI_UP;
+        const auto at = std::find(buttons.begin(), buttons.end(), focus);
+        Rml::Element* t = nullptr;
+        if (at == buttons.end())
+            t = buttons.front();
+        else if (back && at != buttons.begin())
+            t = *(at - 1);
+        else if (!back && at + 1 != buttons.end())
+            t = *(at + 1);
+        if (t) {
+            t->Focus(true);
+            redraw_ = true;
+        }
         return;
     }
     if (!region && focus && focus->GetId() == "l-change")

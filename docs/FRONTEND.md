@@ -104,6 +104,15 @@ containers) in regions: launcher list; panel tab bar, rows, footer; dialog butto
 `disc`, `scale`, `aspect` (`original`/`expanded`), `fullscreen`, `fps`, `frame_timing` (`display`/`exact`), `latency` (`standard`/`low`), `rumble`, `volume`, `clip`, `hud_fix`,
 `hud_layout`, `texture_pack`, `dump_textures`, `mods` (ARCHITECTURE.md § Settings).
 
+## The log
+
+A double-clicked game prints to `log.txt` beside the settings file instead of the console window it
+opened, which would take the text with it when it closes; the run before is kept as `log-prev.txt`.
+It has the version, the texture pack's file count, the headset, errors, and the end-of-run report
+(`textures: ... replaced from the pack`). Started from a terminal, or with its output redirected, the
+game prints there as always. `log = false` in the settings file turns it off, and `DREAMCOMP_LOG=1`
+in the environment forces it. Windows only, except when forced. Code: `open_log` in `src/core.cpp`.
+
 ## How it is built
 
 | Piece | Where | Notes |

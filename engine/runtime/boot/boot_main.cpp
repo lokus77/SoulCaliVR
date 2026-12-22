@@ -2731,8 +2731,9 @@ int main(int argc, char** argv) {
             std::string err;
             const auto t0 = std::chrono::steady_clock::now();
             if (replacer.open_pack(texture_pack, &err))
-                std::printf("texture pack: %s, %zu textures (indexed in %.1f ms)\n",
-                            texture_pack.c_str(), replacer.pack_size(),
+                std::printf("texture pack: %s, %zu textures, %zu of them named by Flycast (indexed "
+                            "in %.1f ms)\n",
+                            texture_pack.c_str(), replacer.pack_size(), replacer.flycast_size(),
                             std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count());
