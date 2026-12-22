@@ -78,9 +78,8 @@ tabs, depth, size, recentre, 3D to flat, close with B held, short click as Start
 
 ## Not verified / limits
 
-- The virtual screen and the 3D mode work on a headset (user report, 2026-12-22). Not measured:
+- The virtual screen, the 3D mode, vibration and the menu work on a headset (user report, 2026-12-22). Not measured:
   latency, long-session comfort, each controller binding, runtimes other than the user's.
 - The eyes are drawn at the game's 60 Hz; the compositor re-projects the screen, not the parallax.
 - The game's culling limits how far to the side one can look. Frames read from video memory
-  (movies) are flat. The menu has not been seen
-  on a real headset yet.
+  (movies) are flat.
