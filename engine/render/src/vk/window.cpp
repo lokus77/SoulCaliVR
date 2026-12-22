@@ -742,6 +742,31 @@ float Window::pad_value(unsigned player, PadControl c) const noexcept {
                                                           : 0.0f;
 }
 
+void Window::push_pad_button(PadControl c, bool down, bool menu) {
+    SDL_GamepadButton b = SDL_GAMEPAD_BUTTON_INVALID;
+    switch (c) {
+        case PadControl::A: b = SDL_GAMEPAD_BUTTON_SOUTH; break;
+        case PadControl::B: b = SDL_GAMEPAD_BUTTON_EAST; break;
+        case PadControl::Up: b = SDL_GAMEPAD_BUTTON_DPAD_UP; break;
+        case PadControl::Down: b = SDL_GAMEPAD_BUTTON_DPAD_DOWN; break;
+        case PadControl::Left: b = SDL_GAMEPAD_BUTTON_DPAD_LEFT; break;
+        case PadControl::Right: b = SDL_GAMEPAD_BUTTON_DPAD_RIGHT; break;
+        case PadControl::LeftTrigger: b = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER; break;
+        case PadControl::RightTrigger: b = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER; break;
+        case PadControl::Start: b = SDL_GAMEPAD_BUTTON_START; break;
+        default: break;
+    }
+    if (menu)
+        b = SDL_GAMEPAD_BUTTON_BACK;
+    if (b == SDL_GAMEPAD_BUTTON_INVALID)
+        return;
+    SDL_Event e{};
+    e.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+    e.gbutton.button = static_cast<Uint8>(b);
+    e.gbutton.down = down;
+    SDL_PushEvent(&e);
+}
+
 void Window::rumble(unsigned player, float strength, unsigned ms) noexcept {
     if (player >= pads_.size() || !pads_[player])
         return;

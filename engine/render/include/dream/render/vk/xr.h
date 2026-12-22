@@ -12,7 +12,8 @@
 //   left stick         analogue stick, and the d-pad past half travel
 //   A B X Y            A B X Y
 //   triggers           the analogue triggers
-//   left menu button   Start (also: left stick click)
+//   left menu button   Start (also: a short left stick click)
+//   left stick click   held: the menu (take_menu_press())
 //   right stick        up/down: screen size, left/right: screen distance
 //   right stick click  recentre the screen in front of you
 //
@@ -21,6 +22,7 @@
 // after every presented frame. Built without OpenXR, init() just fails.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -56,28 +58,40 @@ public:
     // TRANSFER_SRC_OPTIMAL), and is left in that same layout.
     void publish_image(VkImage image, VkImageLayout layout, std::uint32_t width,
                        std::uint32_t height);
-    // The same for a frame that only exists on the host: width * height RGBA8888, row 0 on top.
     // Stereo (stereo.h): the screen becomes a window on the scene. eye_views() says where the
     // player's eyes are relative to it, left then right; the caller draws the frame for each and
     // hands both over with publish_stereo() (images in SHADER_READ_ONLY_OPTIMAL). eye_views() is
     // false until the headset has been located.
     bool eye_views(StereoEye out[2]) const;
     void publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h);
-    // Strength of the depth effect and of head movement: 1 is true to life, 0 flat.
-    float depth = 1.0f;
+    // publish_image() for a frame that only exists on the host: RGBA8888, row 0 on top.
     void publish_pixels(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height);
+    // A menu over the game: premultiplied RGBA8888, on a layer of its own nearer than the screen,
+    // the same apparent size whatever the screen's. Stays until hide_menu(). Any thread.
+    void publish_menu(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height);
+    void hide_menu();
+    // True once after the player asked for the menu (left stick held down).
+    bool take_menu_press();
+    // The screen straight ahead of the player again, at the next headset frame.
+    void recentre();
 
     // "VirtualDesktopXR 1.0.x", once init() succeeded.
     std::string runtime_name() const;
-    // The headset asked the application to quit (the user closed it from the headset's menu).
     // Vibrates both controllers: strength 0..1 for `ms` milliseconds, 0 stops. Any thread; the
-    // frame thread sends it, and a newer call replaces one not sent yet (render/rumble.h keeps pulses long enough).
+    // frame thread sends it, and a newer call replaces one not sent yet (rumble.h keeps pulses
+    // long enough).
     void rumble(float strength, unsigned ms);
+    // The headset asked the application to quit (the user closed it from the headset's menu).
     bool exit_requested() const noexcept;
 
     // The screen: metres from the head when recentred, and width (height follows the picture).
-    float distance = 2.5f;
-    float screen_width = 3.2f;
+    // The right stick changes them too. Any thread.
+    static constexpr float kMinDistance = 0.6f, kMaxDistance = 10.0f;
+    static constexpr float kMinWidth = 0.5f, kMaxWidth = 12.0f;
+    std::atomic<float> distance{2.5f};
+    std::atomic<float> screen_width{3.2f};
+    // Strength of the depth effect and of head movement: 1 is true to life, 0 flat.
+    std::atomic<float> depth{1.0f};
 
 private:
     struct Impl;

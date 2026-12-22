@@ -23,6 +23,10 @@ void XrScreen::publish_pixels(const std::uint32_t*, std::uint32_t, std::uint32_t
 bool XrScreen::eye_views(StereoEye*) const { return false; }
 void XrScreen::publish_stereo(VkImage, VkImage, std::uint32_t, std::uint32_t) {}
 void XrScreen::rumble(float, unsigned) {}
+void XrScreen::publish_menu(const std::uint32_t*, std::uint32_t, std::uint32_t) {}
+void XrScreen::hide_menu() {}
+bool XrScreen::take_menu_press() { return false; }
+void XrScreen::recentre() {}
 std::string XrScreen::runtime_name() const { return {}; }
 bool XrScreen::exit_requested() const noexcept { return false; }
 
@@ -57,6 +61,9 @@ namespace dream::render::vk {
 namespace {
 
 constexpr int kSlots = 3;
+// Only copied from and to; sampled because AttachmentImage makes a view, which needs some use.
+constexpr VkImageUsageFlags kMailUsage =
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
 std::vector<std::string> split_spaces(const std::string& s) {
     std::vector<std::string> out;
@@ -129,6 +136,7 @@ struct XrScreen::Impl {
 
     Context* ctx = nullptr;
     std::uint32_t width = 0, height = 0;  // one eye; the images hold two, side by side
+    VkFormat sc_format = VK_FORMAT_UNDEFINED;  // the swapchains'
     VkFormat mail_format = VK_FORMAT_R8G8B8A8_UNORM;
 
     // The mailbox: the game thread writes a slot that is neither the latest nor being read, then
@@ -162,9 +170,13 @@ struct XrScreen::Impl {
     XrPosef screen_pose{{0, 0, 0, 1}, {0, 0, -2.5f}};
     bool recentre_was = false;
 
-    float* distance = nullptr;
-    float* screen_width = nullptr;
-    float* depth = nullptr;
+    std::atomic<float>* distance = nullptr;
+    std::atomic<float>* screen_width = nullptr;
+    std::atomic<float>* depth = nullptr;
+    std::atomic<bool> recentre_asked{false};
+    std::atomic<bool> menu_press{false};
+    bool click_was = false, click_used = false;  // left stick click
+    float click_held = 0.0f, start_pulse = 0.0f;
 
     // Where the eyes are, for the game thread to draw from (eye_views()).
     mutable std::mutex eye_mutex;
@@ -198,6 +210,28 @@ struct XrScreen::Impl {
         return p;
     }
 
+    bool make_swapchain(std::uint32_t w, std::uint32_t h, XrSwapchain& chain,
+                        std::vector<XrSwapchainImageVulkanKHR>& images, std::string& error) {
+        XrSwapchainCreateInfo sw{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        sw.usageFlags =
+            XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        sw.format = sc_format;
+        sw.sampleCount = 1;
+        sw.width = w;
+        sw.height = h;
+        sw.faceCount = 1;
+        sw.arraySize = 1;
+        sw.mipCount = 1;
+        if (!check(xrCreateSwapchain(session, &sw, &chain), "xrCreateSwapchain", error))
+            return false;
+        std::uint32_t n = 0;
+        xrEnumerateSwapchainImages(chain, 0, &n, nullptr);
+        images.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+        return check(xrEnumerateSwapchainImages(
+                         chain, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())),
+                     "xrEnumerateSwapchainImages", error);
+    }
+
     void suggest(const char* profile,
                  const std::vector<std::pair<XrAction, const char*>>& bindings) {
         std::vector<XrActionSuggestedBinding> b;
@@ -226,7 +260,7 @@ struct XrScreen::Impl {
         btn_x = make_action("button_x", "X", XR_ACTION_TYPE_BOOLEAN_INPUT);
         btn_y = make_action("button_y", "Y", XR_ACTION_TYPE_BOOLEAN_INPUT);
         menu = make_action("start", "Start", XR_ACTION_TYPE_BOOLEAN_INPUT);
-        click_l = make_action("start_alt", "Start (stick click)", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        click_l = make_action("start_alt", "Menu (hold), Start (click)", XR_ACTION_TYPE_BOOLEAN_INPUT);
         click_r = make_action("recentre", "Recentre screen", XR_ACTION_TYPE_BOOLEAN_INPUT);
 
         haptic = make_action("rumble", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT);
@@ -356,16 +390,32 @@ struct XrScreen::Impl {
         put(PadControl::B, get_bool(btn_b) ? 1.0f : 0.0f);
         put(PadControl::X, get_bool(btn_x) ? 1.0f : 0.0f);
         put(PadControl::Y, get_bool(btn_y) ? 1.0f : 0.0f);
-        put(PadControl::Start, (get_bool(menu) || get_bool(click_l)) ? 1.0f : 0.0f);
+        // Left stick click: held, the menu; let go before that, Start.
+        const bool click = get_bool(click_l);
+        start_pulse = std::max(0.0f, start_pulse - dt);
+        if (click && !click_was) {
+            click_held = 0.0f;
+            click_used = false;
+        } else if (click) {
+            click_held += dt;
+        }
+        if (click && !click_used && click_held >= 0.4f) {
+            click_used = true;
+            menu_press = true;
+        }
+        if (!click && click_was && !click_used)
+            start_pulse = 0.1f;
+        click_was = click;
+        put(PadControl::Start, (get_bool(menu) || start_pulse > 0.0f) ? 1.0f : 0.0f);
         put(PadControl::LeftTrigger, get_float(trig_l));
         put(PadControl::RightTrigger, get_float(trig_r));
 
         // The right hand moves the screen.
         const XrVector2f r = get_vec(stick_r);
         if (std::fabs(r.y) > 0.3f)
-            *screen_width = std::clamp(*screen_width * (1.0f + r.y * dt), 0.5f, 12.0f);
+            *screen_width = std::clamp(screen_width->load() * (1.0f + r.y * dt), kMinWidth, kMaxWidth);
         if (std::fabs(r.x) > 0.3f)
-            *distance = std::clamp(*distance + r.x * dt * 1.5f, 0.6f, 10.0f);
+            *distance = std::clamp(distance->load() + r.x * dt * 1.5f, kMinDistance, kMaxDistance);
         const bool rc = get_bool(click_r);
         if (rc && !recentre_was)
             centred = false;
@@ -391,9 +441,12 @@ struct XrScreen::Impl {
     float yaw_ = 0.0f;
 
     void place_screen() {
-        const float fx = -std::sin(yaw_), fz = -std::cos(yaw_);
         screen_pose.orientation = {0.0f, std::sin(yaw_ * 0.5f), 0.0f, std::cos(yaw_ * 0.5f)};
-        screen_pose.position = {head_pos.x + fx * *distance, head_pos.y, head_pos.z + fz * *distance};
+        screen_pose.position = ahead(*distance);
+    }
+    // `d` metres straight ahead of where the player was when the screen was centred.
+    XrVector3f ahead(float d) const {
+        return {head_pos.x - std::sin(yaw_) * d, head_pos.y, head_pos.z - std::cos(yaw_) * d};
     }
 
     // Locates the eyes and expresses them in the window's own terms. The picture drawn from them
@@ -420,7 +473,7 @@ struct XrScreen::Impl {
         }
         const float half_w = *screen_width * 0.5f, half_h = half_w / a;
         const float c = std::cos(yaw_), s = std::sin(yaw_);
-        const float strength = std::clamp(*depth, 0.0f, 3.0f);
+        const float strength = std::clamp(depth->load(), 0.0f, 3.0f);
         StereoEye out[2];
         for (int i = 0; i < 2; ++i) {
             const XrVector3f& p = views[i].pose.position;
@@ -439,37 +492,83 @@ struct XrScreen::Impl {
         eyes_valid = true;
     }
 
-    // Copies the latest published frame into a swapchain image. Frame thread.
-    bool copy_latest() {
-        int s;
-        bool stereo;
+    // The menu layer: a swapchain of the menu picture's own size, made again when that changes.
+    // True while there is something to show. Frame thread.
+    bool update_menu() {
         {
-            std::lock_guard<std::mutex> lock(mail_mutex);
-            if (latest < 0 || seq == copied_seq)
-                return released_once;  // nothing new: the last released image stays up
-            s = latest;
-            reading = s;
-            copied_seq = seq;
-            stereo = slots[s].stereo;
+            std::lock_guard<std::mutex> lock(menu_mutex);
+            if (!menu_shown) {
+                menu_ready = false;  // the next one starts with a picture of its own
+                return false;
+            }
+            if (!menu_fresh)
+                return menu_ready;
+            menu_fresh = false;
+            menu_px.swap(menu_next);
+            menu_w = menu_next_w;
+            menu_h = menu_next_h;
         }
-        VkDevice dev = ctx->device();
-        vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, 1'000'000'000ull);
+        if (!menu_chain || menu_w != menu_chain_w || menu_h != menu_chain_h) {
+            menu_ready = false;
+            if (menu_chain)
+                xrDestroySwapchain(menu_chain);
+            menu_chain = XR_NULL_HANDLE;
+            std::string error;
+            if (!make_swapchain(menu_w, menu_h, menu_chain, menu_images, error)) {
+                std::printf("xr: no menu in the headset: %s\n", error.c_str());
+                return false;
+            }
+            menu_chain_w = menu_w;
+            menu_chain_h = menu_h;
+        }
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(menu_w) * menu_h * 4;
+        if (!menu_staging.ensure(*ctx, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
+            return menu_ready;
+        if (mail_format == VK_FORMAT_B8G8R8A8_UNORM)
+            for (auto& c : menu_px)
+                c = (c & 0xFF00FF00u) | ((c >> 16) & 0xFFu) | ((c & 0xFFu) << 16);
+        menu_staging.write(menu_px.data(), static_cast<std::size_t>(bytes));
+        if (fill_image(menu_chain, menu_images, [&](VkCommandBuffer cmd, VkImage dst) {
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {menu_w, menu_h, 1};
+                vkCmdCopyBufferToImage(cmd, menu_staging.handle(), dst,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            }))
+            menu_ready = true;
+        return menu_ready;
+    }
+    std::mutex menu_mutex;  // the next six
+    bool menu_shown = false, menu_fresh = false;
+    std::vector<std::uint32_t> menu_next;
+    std::uint32_t menu_next_w = 0, menu_next_h = 0;
+    // Frame thread.
+    std::vector<std::uint32_t> menu_px;
+    std::uint32_t menu_w = 0, menu_h = 0, menu_chain_w = 0, menu_chain_h = 0;
+    XrSwapchain menu_chain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageVulkanKHR> menu_images;
+    HostBuffer menu_staging;
+    bool menu_ready = false;
 
+    // Fills the next image of `chain`: `record` gets it in TRANSFER_DST_OPTIMAL. Frame thread.
+    bool fill_image(XrSwapchain chain, const std::vector<XrSwapchainImageVulkanKHR>& images,
+                    const std::function<void(VkCommandBuffer, VkImage)>& record) {
+        VkDevice dev = ctx->device();
         std::uint32_t index = 0;
         XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         XrResult r;
         {
             std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
-            r = xrAcquireSwapchainImage(swapchain, &ai, &index);
+            r = xrAcquireSwapchainImage(chain, &ai, &index);
         }
         bool ok = XR_SUCCEEDED(r);
         if (ok) {
             XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wi.timeout = 100'000'000;  // 100 ms
-            ok = XR_SUCCEEDED(xrWaitSwapchainImage(swapchain, &wi));
+            ok = XR_SUCCEEDED(xrWaitSwapchainImage(chain, &wi));
         }
         if (ok) {
-            VkImage dst = sc_images[index].image;
+            VkImage dst = images[index].image;
             vkResetCommandBuffer(xr_cmd, 0);
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -477,12 +576,7 @@ struct XrScreen::Impl {
             image_barrier(xr_cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkImageCopy region{};
-            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.extent = {stereo ? width * 2 : width, height, 1};
-            vkCmdCopyImage(xr_cmd, slots[s].image.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            record(xr_cmd, dst);
             // Colour swapchain images go back to the runtime as colour attachments.
             image_barrier(xr_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -503,10 +597,37 @@ struct XrScreen::Impl {
         if (XR_SUCCEEDED(r)) {
             XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
-            if (XR_SUCCEEDED(xrReleaseSwapchainImage(swapchain, &ri)) && ok) {
-                released_once = true;
-                shown_stereo = stereo;
-            }
+            ok = XR_SUCCEEDED(xrReleaseSwapchainImage(chain, &ri)) && ok;
+        }
+        return ok;
+    }
+
+    // Copies the latest published frame into a swapchain image. Frame thread.
+    bool copy_latest() {
+        int s;
+        bool stereo;
+        {
+            std::lock_guard<std::mutex> lock(mail_mutex);
+            if (latest < 0 || seq == copied_seq)
+                return released_once;  // nothing new: the last released image stays up
+            s = latest;
+            reading = s;
+            copied_seq = seq;
+            stereo = slots[s].stereo;
+        }
+        VkDevice dev = ctx->device();
+        vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, 1'000'000'000ull);
+
+        if (fill_image(swapchain, sc_images, [&](VkCommandBuffer cmd, VkImage dst) {
+            VkImageCopy region{};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {stereo ? width * 2 : width, height, 1};
+            vkCmdCopyImage(cmd, slots[s].image.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            })) {
+            released_once = true;
+            shown_stereo = stereo;
         }
         {
             std::lock_guard<std::mutex> lock(mail_mutex);
@@ -586,6 +707,8 @@ struct XrScreen::Impl {
                 read_controls(std::min(dt, 0.1f));
                 send_rumble();
             }
+            if (recentre_asked.exchange(false))
+                centred = false;
             if (!centred)
                 recentre(fs.predictedDisplayTime);
 
@@ -596,7 +719,8 @@ struct XrScreen::Impl {
 
             XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD},
                                                {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-            const XrCompositionLayerBaseHeader* layers[2] = {};
+            XrCompositionLayerQuad menu_quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+            const XrCompositionLayerBaseHeader* layers[3] = {};
             std::uint32_t layer_count = 0;
             if (fs.shouldRender && copy_latest() && centred) {
                 float a;
@@ -619,6 +743,25 @@ struct XrScreen::Impl {
                     quad.size = {*screen_width, *screen_width / a};
                     layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
                 }
+            }
+            if (fs.shouldRender && centred && update_menu()) {
+                // Nearer than the glass, where the fighters may stand out of it, and about 48
+                // degrees high at any distance.
+                const float d = std::min(*distance * 0.7f, 1.6f), h = d * 0.9f;
+                menu_quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                menu_quad.space = local;
+                menu_quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                menu_quad.subImage.swapchain = menu_chain;
+                menu_quad.subImage.imageRect = {{0, 0},
+                                                {static_cast<std::int32_t>(menu_chain_w),
+                                                 static_cast<std::int32_t>(menu_chain_h)}};
+                menu_quad.pose = screen_pose;
+                menu_quad.pose.position = ahead(d);
+                menu_quad.size = {h * static_cast<float>(menu_chain_w) /
+                                      static_cast<float>(menu_chain_h),
+                                  h};
+                layers[layer_count++] =
+                    reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menu_quad);
             }
             XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
             ei.displayTime = fs.predictedDisplayTime;
@@ -721,6 +864,7 @@ struct XrScreen::Impl {
                     vkDestroyFence(dev, sl.fence, nullptr);
                 sl.fence = VK_NULL_HANDLE;
             }
+            menu_staging.destroy();
             if (xr_fence)
                 vkDestroyFence(dev, xr_fence, nullptr);
             if (game_pool)
@@ -730,6 +874,8 @@ struct XrScreen::Impl {
             xr_fence = VK_NULL_HANDLE;
             game_pool = xr_pool = VK_NULL_HANDLE;
         }
+        if (menu_chain)
+            xrDestroySwapchain(menu_chain);
         if (swapchain)
             xrDestroySwapchain(swapchain);
         if (local)
@@ -745,7 +891,7 @@ struct XrScreen::Impl {
         }
         if (instance)
             xrDestroyInstance(instance);
-        swapchain = XR_NULL_HANDLE;
+        swapchain = menu_chain = XR_NULL_HANDLE;
         local = view = XR_NULL_HANDLE;
         set = XR_NULL_HANDLE;
         session = XR_NULL_HANDLE;
@@ -932,23 +1078,9 @@ bool XrScreen::start(Context& ctx, std::uint32_t width, std::uint32_t height,
     }
     x.mail_format = unorm_twin(chosen);
 
-    XrSwapchainCreateInfo sw{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    sw.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-    sw.format = chosen;
-    sw.sampleCount = 1;
-    sw.width = width * 2;
-    sw.height = height;
-    sw.faceCount = 1;
-    sw.arraySize = 1;
-    sw.mipCount = 1;
-    if (!x.check(xrCreateSwapchain(x.session, &sw, &x.swapchain), "xrCreateSwapchain", error))
+    x.sc_format = chosen;
+    if (!x.make_swapchain(width * 2, height, x.swapchain, x.sc_images, error))
         return false;
-    std::uint32_t ni = 0;
-    xrEnumerateSwapchainImages(x.swapchain, 0, &ni, nullptr);
-    x.sc_images.assign(ni, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
-    xrEnumerateSwapchainImages(
-        x.swapchain, ni, &ni,
-        reinterpret_cast<XrSwapchainImageBaseHeader*>(x.sc_images.data()));
 
     // Vulkan side: the mailbox, and a command pool for each thread.
     VkDevice dev = ctx.device();
@@ -961,7 +1093,7 @@ bool XrScreen::start(Context& ctx, std::uint32_t width, std::uint32_t height,
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     for (auto& sl : x.slots) {
         if (!sl.image.create(ctx, x.mail_format, {width * 2, height},
-                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             kMailUsage,
                              VK_IMAGE_ASPECT_COLOR_BIT)) {
             error = "cannot create the headset's frame images";
             return false;
@@ -1040,6 +1172,24 @@ void XrScreen::rumble(float strength, unsigned ms) {
     m->rumble_new = true;
 }
 
+void XrScreen::publish_menu(const std::uint32_t* rgba, std::uint32_t w, std::uint32_t h) {
+    if (!rgba || !w || !h)
+        return;
+    std::lock_guard<std::mutex> lock(m->menu_mutex);
+    m->menu_next.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
+    m->menu_next_w = w;
+    m->menu_next_h = h;
+    m->menu_fresh = m->menu_shown = true;
+}
+
+void XrScreen::hide_menu() {
+    std::lock_guard<std::mutex> lock(m->menu_mutex);
+    m->menu_shown = m->menu_fresh = false;
+}
+
+bool XrScreen::take_menu_press() { return m->menu_press.exchange(false); }
+void XrScreen::recentre() { m->recentre_asked = true; }
+
 void XrScreen::publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h) {
     Impl& x = *m;
     if (!x.ctx || !x.session || !left || !right)
@@ -1081,7 +1231,7 @@ void XrScreen::publish_pixels(const std::uint32_t* rgba, std::uint32_t w, std::u
     if (sl.up_w != w || sl.up_h != h) {
         sl.upload.destroy();
         if (!sl.upload.create(*x.ctx, VK_FORMAT_R8G8B8A8_UNORM, {w, h},
-                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              kMailUsage,
                               VK_IMAGE_ASPECT_COLOR_BIT)) {
             sl.up_w = sl.up_h = 0;
             x.abort_publish(s);

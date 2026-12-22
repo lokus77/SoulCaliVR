@@ -373,6 +373,8 @@ struct Live {
         constexpr unsigned kMs = static_cast<unsigned>(dream::render::RumbleMix::kPulse * 1000.0);
         for (unsigned p = 0; p < rumble_mix.size(); ++p) {
             float v = 0.0f;
+            if (vr_on && overlay_open())
+                rumble_mix[p].silence(now_s());  // the menu holds the game still
             if (!rumble_mix[p].update(now_s(), v))
                 continue;
             window.rumble(p, v, kMs);
@@ -388,6 +390,71 @@ struct Live {
                             static_cast<double>(v));
         }
     }
+
+    // The headset's controllers drive the overlay (dreamcomp) as an SDL pad would: its buttons
+    // become that pad's events. Left stick held opens it, Start closes it. After it closes the
+    // game sees nothing until every button is let go, so closing with B is not also a kick.
+    void vr_menu_input() {
+        using dream::render::PadControl;
+        if (!vr_on || overlays.empty())
+            return;
+        if (xr.take_menu_press()) {
+            window.push_pad_button(PadControl::Start, true, true);
+            window.push_pad_button(PadControl::Start, false, true);
+        }
+        const auto& pad = dream::render::vk::external_pad(0);
+        auto value = [&](PadControl c) {
+            return pad.value[static_cast<unsigned>(c)].load(std::memory_order_relaxed);
+        };
+        const float x = value(PadControl::StickRight) - value(PadControl::StickLeft);
+        const float y = value(PadControl::StickDown) - value(PadControl::StickUp);
+        // One direction at a time, with some slack so a hand at the threshold does not chatter.
+        const bool wide = std::fabs(x) > std::fabs(y);
+        auto dir = [&](PadControl c, float v, bool axis) {
+            return axis && v > (vr_pad_was[static_cast<unsigned>(c)] ? 0.3f : 0.55f);
+        };
+        const std::pair<PadControl, bool> now[] = {
+            {PadControl::A, value(PadControl::A) > 0.5f},
+            {PadControl::B, value(PadControl::B) > 0.5f},
+            {PadControl::Start, value(PadControl::Start) > 0.5f},
+            {PadControl::LeftTrigger, value(PadControl::LeftTrigger) > 0.5f},
+            {PadControl::RightTrigger, value(PadControl::RightTrigger) > 0.5f},
+            {PadControl::Left, dir(PadControl::Left, -x, wide)},
+            {PadControl::Right, dir(PadControl::Right, x, wide)},
+            {PadControl::Up, dir(PadControl::Up, -y, !wide)},
+            {PadControl::Down, dir(PadControl::Down, y, !wide)}};
+        const bool open = overlay_open();
+        for (const auto& [c, down] : now) {
+            bool& was = vr_pad_was[static_cast<unsigned>(c)];
+            // What was already down when it opened does nothing in it.
+            if (open && vr_overlay_was && down != was)
+                window.push_pad_button(c, down, c == PadControl::Start);
+            was = down;
+        }
+        if (vr_overlay_was && !open)
+            vr_pad_wait = true;
+        vr_overlay_was = open;
+        if (vr_pad_wait && std::all_of(std::begin(pad.value), std::end(pad.value),
+                                       [](const auto& v) { return v.load() == 0.0f; }))
+            vr_pad_wait = false;
+    }
+    std::array<bool, dream::render::kPadControlCount> vr_pad_was{};
+    bool vr_overlay_was = false, vr_pad_wait = false;
+
+    // 3D or flat, changed while playing (HostControls::set_vr_view). At a vblank.
+    void follow_vr_mode() {
+        if (!(vr_on || vr_preview) || want_3d == stereo_on)
+            return;
+        window.context().wait_idle();
+        if (want_3d) {
+            create_eyes(offscreen.width(), offscreen.height());
+            want_3d = stereo_on;  // no memory for it: stay flat
+        } else {
+            for (auto& e : eye_off) e.destroy();
+            stereo_on = eyes_ready = false;
+        }
+    }
+    std::atomic<bool> want_3d{false};
 
     // PCVR in 3D (dreamcomp, render/stereo.h): a target per eye, at the render's own size.
     void create_eyes(std::uint32_t w, std::uint32_t h) {
@@ -503,12 +570,12 @@ struct Live {
         std::printf("window: %s, drawing at %ux%u\n", window.context().caps().device_name.c_str(),
                     w, h);
         std::printf("window: presenting through %s\n", window.present_path().c_str());
+        if (vr_distance > 0.0f)
+            xr.distance = std::clamp(vr_distance, xr.kMinDistance, xr.kMaxDistance);
+        if (vr_size > 0.0f)
+            xr.screen_width = std::clamp(vr_size, xr.kMinWidth, xr.kMaxWidth);
+        xr.depth = vr_depth;
         if (vr_ready) {
-            if (vr_distance > 0.0f)
-                xr.distance = vr_distance;
-            if (vr_size > 0.0f)
-                xr.screen_width = vr_size;
-            xr.depth = vr_depth;
             std::string xr_error;
             vr_on = xr.start(window.context(), w, h, xr_error);
             if (!vr_on)
@@ -516,6 +583,7 @@ struct Live {
         }
         if ((vr_on && vr_3d) || vr_preview)
             create_eyes(w, h);
+        want_3d = stereo_on;
         return true;
     }
 
@@ -660,8 +728,10 @@ struct Live {
         input_polled = false;
         if (!window_open)
             return false;
+        vr_menu_input();
         send_rumble();
         retarget();
+        follow_vr_mode();
         update_counter(guest_cycles);
         pump_menu();
 
@@ -691,7 +761,7 @@ struct Live {
         // (acquiring twice would wait on a fence the first acquire just reset).
         const bool overlay_up = overlay_open();
         // An open overlay owns the keyboard and pads; the game keeps running with them released.
-        window.set_game_input_blocked(overlay_up);
+        window.set_game_input_blocked(overlay_up || vr_pad_wait);
         if (interpolate && interp_ready && from_renderer && !offscreen.readback && !show_fps &&
             !menu.is_open() && !overlay_up) {
             interp_ready = false;
@@ -758,8 +828,12 @@ struct Live {
             from_renderer && !offscreen.readback && !show_fps && !menu.is_open() && !cpu_overlay;
         const std::uint32_t* source =
             direct ? nullptr : (from_renderer ? offscreen.pixels() : pixels.data());
-        // The headset gets the game's own picture, without the monitor's overlays.
+        // The headset gets the game's own picture, and the overlay on a layer of its own.
         if (vr_on) {
+            if (!overlay_up)
+                xr.hide_menu();
+            else if (overlay_px && overlay_changed)
+                xr.publish_menu(overlay_px, window.extent().width, window.extent().height);
             if (stereo_on && eyes_ready && from_renderer)
                 xr.publish_stereo(eye_off[0].colour_image(), eye_off[1].colour_image(),
                                   eye_off[0].width(), eye_off[0].height());
@@ -2581,6 +2655,20 @@ int main(int argc, char** argv) {
                 }
             };
             hc.set_rumble = [lp](float v) { lp->window.rumble_scale = std::clamp(v, 0.0f, 1.0f); };
+            hc.vr_view = [lp](dream::host::VrView& v) {
+                if (!lp->vr_on && !lp->vr_preview)
+                    return false;
+                v = {lp->xr.screen_width, lp->xr.distance, lp->xr.depth, lp->want_3d};
+                return true;
+            };
+            hc.set_vr_view = [lp](const dream::host::VrView& v) {
+                auto& x = lp->xr;
+                x.screen_width = std::clamp(v.size, x.kMinWidth, x.kMaxWidth);
+                x.distance = std::clamp(v.distance, x.kMinDistance, x.kMaxDistance);
+                x.depth = std::clamp(v.depth, 0.0f, 3.0f);
+                lp->want_3d = v.stereo;
+            };
+            hc.vr_recentre = [lp] { lp->xr.recentre(); };
             hc.set_fullscreen = [lp](bool on) { lp->window.set_fullscreen(on); };
             hc.fullscreen = [lp] { return lp->window.fullscreen(); };
             hc.window_aspect = [lp] {

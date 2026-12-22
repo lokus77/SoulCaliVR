@@ -173,6 +173,9 @@ public:
     float pad_value(unsigned player, PadControl c) const noexcept;
     // Rumble on the pad driving `player`, strength 0..1 scaled by rumble_scale, for `ms`
     // milliseconds (0 stops). No-op without a pad or rumble motor.
+    // Queues a pad button's press or release as if an SDL gamepad had sent it (dreamcomp: a host
+    // overlay driven by an ExternalPad). `menu` is the pad's Back/Select, whatever `c` is.
+    static void push_pad_button(PadControl c, bool down, bool menu = false);
     void rumble(unsigned player, float strength, unsigned ms) noexcept;
     float rumble_scale = 1.0f;
 

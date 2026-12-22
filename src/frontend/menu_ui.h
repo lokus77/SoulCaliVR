@@ -3,7 +3,7 @@
 //   launcher   (Pregame only) backdrop, title, a centred list: Load Game / Start Game, Controls,
 //              Settings, Mods, Quit; version bottom-left
 //   panel      the settings panel: a large centred modal with tabs along the top (General,
-//              Controls, Graphics, Sound, Mods), an X close button, option rows on the left and a
+//              Controls, Graphics, VR, Sound, Mods), an X close button, option rows on the left and a
 //              description pane on the right, prompts and Apply at the bottom
 //
 // Pregame shows both in the launcher's own window (launcher.cpp); InGame shows only the panel,
@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dream/render/input.h"
+#include "dream/runtime/host_ext.h"
 #include "dream/translator/config/game_config.h"
 #include "launcher_model.h"
 
@@ -47,6 +48,10 @@ struct UiHost {
     // rewrote it, a call to make the running game use it.
     std::function<std::string()> bindings_path;
     std::function<void()> bindings_changed;
+    // InGame: the headset's screen (HostControls). Unset, or vr_view false: no headset in use.
+    std::function<bool(dream::host::VrView&)> vr_view;
+    std::function<void(const dream::host::VrView&)> set_vr_view;
+    std::function<void()> vr_recentre;
 };
 
 struct UiConfig {
@@ -109,6 +114,11 @@ private:
     std::string tab_general();
     std::string tab_controls();
     std::string tab_graphics();
+    std::string tab_vr();
+    // The headset's view: the running one (true), else what the settings say.
+    bool vr_view(dream::host::VrView& v) const;
+    void vr_change(const std::string& key, float value);
+    dream::host::VrView vr_shown_;  // as the VR tab last drew it
     std::string tab_sound();
     std::string tab_mods();
     std::string row_cycle(const std::string& key, const std::string& name, const std::string& value,

@@ -39,6 +39,14 @@ TEST_CASE("rumble: hits need the game's own vibration to be on") {
     CHECK(m.level(2.26) == 0.0f);
 }
 
+TEST_CASE("rumble: silence ends every pulse") {
+    RumbleMix m;
+    m.game(1.0, 1.0f, 5.0);
+    m.hit(1.0, 0.7f, 0.4);
+    m.silence(1.05);
+    CHECK(m.level(1.06) == 0.0f);
+}
+
 TEST_CASE("rumble: a long pulse is renewed and its end is sent once") {
     RumbleMix m;
     float v = 0;

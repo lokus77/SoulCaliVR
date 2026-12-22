@@ -86,6 +86,16 @@ public:
     }
 };
 
+// The headset's screen (dreamcomp, vk/xr.h): width and distance in metres, depth 1 = true to life.
+struct VrView {
+    float size = 0.0f, distance = 0.0f, depth = 1.0f;
+    bool stereo = false;
+    bool operator==(const VrView& o) const noexcept {
+        return size == o.size && distance == o.distance && depth == o.depth && stereo == o.stereo;
+    }
+    bool operator!=(const VrView& o) const noexcept { return !(*this == o); }
+};
+
 // What an overlay may ask of the running launcher. Set by the launcher once its window is open;
 // empty otherwise (headless), so callers check before calling.
 struct HostControls {
@@ -95,6 +105,11 @@ struct HostControls {
     // dreamcomp: a vibration pulse for a player (0-3) on top of the game's own: strength 0..1,
     // milliseconds. Ignored while the game itself sends none (its vibration option is off).
     std::function<void(unsigned, float, unsigned)> vibrate;
+    // The headset's screen (dreamcomp), any thread. vr_view is false when no headset is in use;
+    // the player's right stick changes the view too.
+    std::function<bool(VrView&)> vr_view;
+    std::function<void(const VrView&)> set_vr_view;
+    std::function<void()> vr_recentre;
     std::function<void(bool)> set_fullscreen;
     std::function<bool()> fullscreen;
     std::function<void(float)> set_volume;       // 0..1, master output level

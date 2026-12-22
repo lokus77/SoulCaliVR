@@ -38,6 +38,8 @@ public:
             hit_until_ = now + seconds;
         }
     }
+    // Ends whatever is running (the game is held still, so it cannot stop its own pulse).
+    void silence(double now) { game_until_ = peak_until_ = hit_until_ = now; }
     float level(double now) const {
         float v = now < game_until_ ? level_ : 0.0f;
         if (now < peak_until_)

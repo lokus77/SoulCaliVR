@@ -1,7 +1,7 @@
 # PCVR (OpenXR)
 
-Setting `vr` (menu: Graphics, VR mode): `false`, `true` (3D, default when on) or `flat`; `vr_depth`
-in percent (menu: VR depth). Flags: `--vr`, `--vr-flat`, `--vr-depth N`, `--vr-distance M`,
+Setting `vr` (menu: VR, VR mode): `false`, `true` (3D, default when on) or `flat`; `vr_depth`
+in percent; `vr_size` and `vr_distance` in metres (menu: VR tab). Flags: `--vr`, `--vr-flat`, `--vr-depth N`, `--vr-distance M`,
 `--vr-size M`. The monitor window stays as it is. Controls: `vk/xr.h`.
 
 ## How the 3D works
@@ -29,6 +29,22 @@ Rules measured on Soulcalibur (EU, fight frame 3000): characters at 1/w 0.24-0.3
 - Under 200 3D vertices, or a mesh over 20x farther than the 2D layers (character select): the
   whole frame is 2D, on the glass.
 
+## The menu in the headset
+
+Left stick held for 0.4 s opens the in-game menu (`XrScreen::take_menu_press()`); a shorter click is
+Start, as before. A selects, B, Start or another hold closes, triggers change tab.
+
+| Piece | Where |
+|---|---|
+| Picture | `XrScreen::publish_menu()`: a quad layer and swapchain of its own, at 0.7 of the screen's distance (1.6 m at most), about 48 degrees high whatever the screen's size |
+| Input | `Live::vr_menu_input()` turns the controllers into SDL pad events, the path a pad takes |
+| Pause | `Core::guest_paused()`: the game waits while the menu is open in a headset; vibration stops |
+| After closing | The game sees no buttons until all are let go (closing with B is not a kick) |
+| VR tab | Depth, size, distance and recentre act at once; VR mode with Apply, 3D/flat without a restart |
+| Remembering | `Core::keep_vr_view()`: writes the view, from the menu or the right stick, once still for a second |
+
+The launcher, before the game starts, is on the monitor only.
+
 ## Vibration
 
 The game drives the emulated Puru Puru Pack (`maple.cpp`). `RumbleMix` (`engine/render/include/dream/
@@ -48,7 +64,7 @@ Soulcalibur ships with vibration **off**: Options, Controller Setup, Vibration. 
 A landed blow is told from a miss by the opponent's life (`hit_vibration` in the EU port; floats at
 `0x8C2C1B9C` and `0x8C2CA27C`, 240 full). Checked on a scripted fight (2026-12-22): every loss of life on
 either side gives a pulse of 0.45 or more; with the game's option off, none. `DREAM_RUMBLE_LOG=1` prints
-every level sent. The strength has not been judged on a headset since this change.
+every level sent. The user confirmed it on the headset.
 
 ## Testing without a headset
 
@@ -56,10 +72,15 @@ every level sent. The strength has not been judged on a headset since this chang
 `-L`/`-R` files. Checked 2026-12-22: fight at 0, +0.4 and -0.4 m, character select, VS, menus and
 part of the attract mode at +0.3 m, no gaps; the window's picture is byte-identical to before.
 
+The headset menu was checked with a pretend OpenXR runtime (`XR_RUNTIME_JSON`; not in the repository)
+that plays scripted controllers and dumps the layers, with Vulkan validation, in RGBA and BGRA: open,
+tabs, depth, size, recentre, 3D to flat, close with B held, short click as Start.
+
 ## Not verified / limits
 
 - The virtual screen and the 3D mode work on a headset (user report, 2026-12-22). Not measured:
   latency, long-session comfort, each controller binding, runtimes other than the user's.
 - The eyes are drawn at the game's 60 Hz; the compositor re-projects the screen, not the parallax.
 - The game's culling limits how far to the side one can look. Frames read from video memory
-  (movies) are flat. No dreamcomp menus in the headset.
+  (movies) are flat. The menu has not been seen
+  on a real headset yet.

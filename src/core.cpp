@@ -287,7 +287,7 @@ public:
             const std::string key = kv.substr(0, eq);
             if (eq != std::string::npos &&
                 (key == "texture_pack" || key == "dump_textures" || key == "aspect" ||
-                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
+                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
                  key == "fps" || key == "frame_timing" || key == "latency"))
                 g_settings.set(key, kv.substr(eq + 1));
         }
@@ -317,16 +317,19 @@ public:
         if (g_settings.get_bool("fullscreen", false) && !has_flag(args, "--fullscreen"))
             args.push_back("--fullscreen");
         // PCVR (engine vk/xr.h): the picture also on a virtual screen in an OpenXR headset.
-        // vr: false, true (stereoscopic 3D) or flat; vr_depth: percent.
+        // vr: false, true (stereoscopic 3D) or flat; vr_depth: percent; vr_size, vr_distance: metres.
         const bool vr_flat = g_settings.get("vr") == "flat";
         if ((vr_flat || g_settings.get_bool("vr", false)) && !has_flag(args, "--vr"))
             args.push_back("--vr");
         if (vr_flat && !has_flag(args, "--vr-flat"))
             args.push_back("--vr-flat");
-        if (!g_settings.get("vr_depth").empty() && !has_flag(args, "--vr-depth")) {
-            args.push_back("--vr-depth");
-            args.push_back(g_settings.get("vr_depth"));
-        }
+        for (const auto& [key, flag] : {std::pair{"vr_depth", "--vr-depth"},
+                                        std::pair{"vr_size", "--vr-size"},
+                                        std::pair{"vr_distance", "--vr-distance"}})
+            if (!g_settings.get(key).empty() && !has_flag(args, flag)) {
+                args.push_back(flag);
+                args.push_back(g_settings.get(key));
+            }
         // Frame rate (docs/INTERPOLATION.md): auto blends a frame between game frames on displays
         // above 60 Hz; 120 forces it; 60 is the game's own rate only.
         if (!has_flag(args, "--interpolate") && !has_flag(args, "--interpolate-auto")) {
@@ -541,6 +544,8 @@ public:
 #endif
         ++vblanks_;
         follow_window();
+        if (vblanks_ % 60 == 0)
+            keep_vr_view(false);
         if (g_port && g_port->widescreen)
             g_port->widescreen(sys, widescreen() ? target_aspect() : 4.0f / 3.0f);
         if (g_port && g_port->on_vblank)
@@ -750,7 +755,13 @@ public:
     bool overlay_open() override { return overlay_ && overlay_->is_open(); }
     // The HUD editor's pause (P key / Pause button): the game holds at its vblank and the last
     // frame is redrawn with each HUD change (host_ext.h guest_paused).
-    bool guest_paused() override { return hud_paused_.load(std::memory_order_relaxed); }
+    // In a headset the menu holds the game too: nobody can fight and read a panel in front of them.
+    bool guest_paused() override {
+        dream::host::VrView v;
+        const auto& hc = dream::host::host_controls();
+        return hud_paused_.load(std::memory_order_relaxed) ||
+               (overlay_ && overlay_->menu_open() && hc.vr_view && hc.vr_view(v));
+    }
     void on_paused_tick() override {
         if (overlay_)
             overlay_->on_paused_tick();
@@ -788,6 +799,12 @@ public:
         if (hc.set_rumble)
             hc.set_rumble(static_cast<float>(std::clamp(g_settings.get_int("rumble", 100), 0, 100)) /
                           100.0f);
+        dream::host::VrView view;
+        if (const std::string vr = g_settings.get("vr");
+            hc.vr_view && hc.vr_view(view) && (vr == "flat" || g_settings.get_bool("vr", false))) {
+            view.stereo = vr != "flat";
+            hc.set_vr_view(view);
+        }
         if (hc.set_volume)
             hc.set_volume(static_cast<float>(std::clamp(g_settings.get_int("volume", 100), 0, 100)) /
                           100.0f);
@@ -806,7 +823,46 @@ public:
                     g_settings.get_bool("fullscreen", false) ? "on" : "off");
     }
 
+    // The headset's screen as the player left it (menu or right stick) goes to the settings file
+    // once it has been still for a second. Written to the file alone, so choices made on this
+    // run's command line (--set) stay out of it.
+    void keep_vr_view(bool now) {
+        const auto& hc = dream::host::host_controls();
+        dream::host::VrView v;
+        if (!hc.vr_view || !hc.vr_view(v))
+            return;
+        if (!vr_seen_) {
+            vr_seen_ = true;
+            vr_kept_ = vr_last_ = v;
+            return;
+        }
+        const bool still = v == vr_last_;
+        vr_last_ = v;
+        v.stereo = vr_kept_.stereo;  // VR mode is saved by Apply
+        if ((!still && !now) || v == vr_kept_)
+            return;
+        Settings file;
+        file.load(g_settings.file());
+        auto put = [&](const char* key, const char* fmt, double value, bool changed) {
+            if (!changed)
+                return;
+            char buf[32];
+            std::snprintf(buf, sizeof buf, fmt, value);
+            file.set(key, buf);
+            g_settings.set(key, buf);
+        };
+        put("vr_size", "%.2f", v.size, v.size != vr_kept_.size);
+        put("vr_distance", "%.2f", v.distance, v.distance != vr_kept_.distance);
+        put("vr_depth", "%.0f", v.depth * 100.0, v.depth != vr_kept_.depth);
+        vr_kept_ = v;
+        if (!file.save())
+            std::fprintf(stderr, "dreamcomp: could not write %s\n", file.file().string().c_str());
+    }
+    bool vr_seen_ = false;
+    dream::host::VrView vr_kept_, vr_last_;
+
     void on_stop(dream::System& sys, const char* why) override {
+        keep_vr_view(true);
 #ifdef DREAMCOMP_WITH_FRONTEND
         overlay_.reset();
 #endif

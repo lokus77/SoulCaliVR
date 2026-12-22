@@ -160,8 +160,9 @@ body.ingame #panel { background-color: rgba(8, 12, 22, 228); }
 .ptab {
 	height: 64dp;
 	line-height: 62dp;
-	padding: 0 20dp;
-	font-size: 25dp;
+	padding: 0 13dp;
+	font-size: 23dp;
+	white-space: nowrap;
 	letter-spacing: 1dp;
 	color: #8f9bb2;
 	border-bottom: 2dp transparent;
@@ -183,6 +184,8 @@ body.ingame #panel { background-color: rgba(8, 12, 22, 228); }
 }
 .pclose:hover, .pclose:focus { background-color: rgba(79, 179, 255, 40); color: #ffffff; }
 .pquit {
+	flex: 0 0 auto;
+	white-space: nowrap;
 	height: 38dp;
 	line-height: 34dp;
 	padding: 0 16dp;

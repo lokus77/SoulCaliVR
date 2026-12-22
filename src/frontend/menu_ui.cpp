@@ -25,9 +25,11 @@ namespace {
 constexpr const char* kTabs[][2] = {{"general", "General"},
                                     {"controls", "Controls"},
                                     {"graphics", "Graphics"},
+                                    {"vr", "VR"},
                                     {"sound", "Sound"},
                                     {"mods", "Mods"}};
-constexpr int kTabCount = 5;
+constexpr int kTabCount = 6;
+constexpr int kTabVr = 3;
 
 // Menu language: English, or Spanish from the table in menu_ui_es.inc. The `ui_language` setting
 // chooses; without it, Spanish when the port's [game] language is Spanish.
@@ -560,6 +562,8 @@ std::string MenuUi::row_onoff(const std::string& key, const std::string& name, b
 void MenuUi::select(const std::string& key, const std::string& value) {
     if (key == "texture_pack")
         toggle(key, value == "true" ? 1 : -1);
+    else if (key == "vr_depth")
+        vr_change(key, static_cast<float>(std::atoi(value.c_str())) / 100.0f);
     else
         draft_.set(key, value);
     want_focus_ = "o-" + key + "-" + id_safe(value);
@@ -943,21 +947,6 @@ std::string MenuUi::tab_graphics() {
                    draft_.get_bool("fullscreen", false) ? "true" : "false",
                    tr("Borderless fullscreen on the window's display. Alt+Enter switches at any time."),
                    true);
-    s += row_radio("vr", tr("VR mode"), {{"false", tr("Off")}, {"true", tr("3D")}, {"flat", tr("Flat screen")}},
-                   draft_.get("vr") == "flat" ? "flat" : draft_.get_bool("vr", false) ? "true" : "false",
-                   tr("Also shows the game on a large virtual screen in a PC VR headset (OpenXR: "
-                      "Virtual Desktop, SteamVR, Quest Link, Pico Connect), played with its "
-                      "controllers.<br/><br/>Left stick and A B X Y as on the pad, triggers L and R, "
-                      "left menu button Start. Right stick: screen size and distance; click it to "
-                      "recentre.<br/><br/><b>3D</b>: the screen is a window with the fight in real depth; move "
-                      "your head to look around it. <b>Flat screen</b>: the plain picture."),
-                   false);
-    if (draft_.get("vr") != "flat" && draft_.get_bool("vr", false))
-        s += row_radio("vr_depth", tr("VR depth"), {{"50", tr("Soft")}, {"100", tr("Natural")}, {"150", tr("Strong")}},
-                       std::to_string(draft_.get_int("vr_depth", 100)),
-                       tr("How deep the 3D looks and how much the view shifts when you move your "
-                          "head. Lower it if it tires your eyes."),
-                       false);
 #ifdef _WIN32
     s += row_radio("latency", tr("Latency"), {{"standard", tr("Standard")}, {"low", tr("Low")}},
                    draft_.get("latency", "standard") == "low" ? "low" : "standard",
@@ -982,6 +971,96 @@ std::string MenuUi::tab_graphics() {
                        "Expanded aspect ratio."),
                        true, {wide, wide});
     }
+    return s;
+}
+
+// The headset's screen. While one is in use its rows act at once and are remembered (core.cpp), as
+// nobody can judge a size or a depth through an Apply button; VR mode waits for Apply like the rest.
+bool MenuUi::vr_view(dream::host::VrView& v) const {
+    if (mode_ == Mode::InGame && host_.vr_view && host_.vr_view(v))
+        return true;
+    auto num = [&](const char* key, float def) {
+        const float f = std::strtof(draft_.get(key).c_str(), nullptr);
+        return f > 0.0f ? f : def;
+    };
+    v.size = num("vr_size", 3.2f);
+    v.distance = num("vr_distance", 2.5f);
+    v.depth = static_cast<float>(draft_.get_int("vr_depth", 100)) / 100.0f;
+    v.stereo = draft_.get("vr") != "flat";
+    return false;
+}
+
+void MenuUi::vr_change(const std::string& key, float value) {
+    dream::host::VrView v;
+    const bool live = vr_view(v);
+    // The same limits as vk/xr.h.
+    if (key == "vr_size")
+        value = v.size = std::clamp(value, 0.5f, 12.0f);
+    else if (key == "vr_distance")
+        value = v.distance = std::clamp(value, 0.6f, 10.0f);
+    else
+        v.depth = value;
+    if (live && host_.set_vr_view) {
+        host_.set_vr_view(v);
+    } else {
+        char buf[32];
+        if (key == "vr_depth")
+            std::snprintf(buf, sizeof buf, "%d", static_cast<int>(value * 100.0f + 0.5f));
+        else
+            std::snprintf(buf, sizeof buf, "%.2f", static_cast<double>(value));
+        draft_.set(key, buf);
+    }
+    dirty_ = true;
+}
+
+std::string MenuUi::tab_vr() {
+    dream::host::VrView v;
+    const bool live = vr_view(v);
+    vr_shown_ = v;
+    auto metres = [](float f) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.1f m", static_cast<double>(f));
+        if (g_spanish)
+            std::replace(buf, buf + std::strlen(buf), '.', ',');
+        return std::string(buf);
+    };
+    std::string s;
+    // Started with --vr, without the setting: show what is running.
+    const std::string saved = draft_.get("vr");
+    const std::string mode = saved.empty() && live       ? (v.stereo ? "true" : "flat")
+                             : saved == "flat"           ? "flat"
+                             : draft_.get_bool("vr", false) ? "true"
+                                                         : "false";
+    const std::string modes =
+        tr("<b>3D</b>: the screen is a window with the fight in real depth; move your head to look "
+           "around it.<br/><b>Flat screen</b>: the plain picture.");
+    // In a headset the reader knows what it is; what they need is the controls.
+    s += row_radio("vr", tr("VR mode"), {{"false", tr("Off")}, {"true", tr("3D")}, {"flat", tr("Flat screen")}},
+                   mode,
+                   live ? modes + tr("<br/><b>Off</b>: from the next start.<br/><br/>Hold the left "
+                                     "stick down for this menu. The game waits while it is open.")
+                        : tr("Also shows the game on a large virtual screen in a PC VR headset "
+                             "(OpenXR), played with its controllers.<br/><br/>") + modes +
+                              tr("<br/><br/>Hold the left stick down for this menu in the headset."),
+                   live);
+    if (mode == "true")
+        s += row_radio("vr_depth", tr("VR depth"), {{"50", tr("Soft")}, {"100", tr("Natural")}, {"150", tr("Strong")}},
+                       std::to_string(static_cast<int>(v.depth * 100.0f + 0.5f)),
+                       tr("How deep the 3D looks and how much the view shifts when you move your "
+                          "head. Lower it if it tires your eyes."),
+                       true);
+    s += row_cycle("vr_size", tr("Screen size"), metres(v.size),
+                   tr("The width of the screen in the headset. Also: right stick up and down, at any "
+                      "time."),
+                   live);
+    s += row_cycle("vr_distance", tr("Screen distance"), metres(v.distance),
+                   tr("How far away the screen stands. Also: right stick left and right, at any "
+                      "time."),
+                   live);
+    s += row_button("r-vr-recentre", "vr-recentre", tr("Recentre"), tr("Recentre"),
+                    tr("Puts the screen straight in front of you. Also: click the right stick, at any "
+                       "time."),
+                    live);
     return s;
 }
 
@@ -1049,7 +1128,12 @@ std::string MenuUi::tab_mods() {
 
 std::string MenuUi::page_panel() {
     descs_.clear();
-    std::string s = "<div id=\"shade\"></div><div id=\"panel\"><div id=\"ptabs\">";
+    // In a headset the menu is a sheet of its own in front of the screen: a shade would only show
+    // as a dark rectangle around it.
+    dream::host::VrView view;
+    const bool headset = mode_ == Mode::InGame && vr_view(view);
+    std::string s = std::string(headset ? "" : "<div id=\"shade\"></div>") +
+                    "<div id=\"panel\"><div id=\"ptabs\">";
     for (int i = 0; i < kTabCount; ++i)
         s += std::string("<div id=\"tab-") + kTabs[i][0] + "\" class=\"ptab focusable" +
              (i == tab_ ? " active" : "") + "\" act=\"tab:" + std::to_string(i) + "\">" +
@@ -1063,12 +1147,16 @@ std::string MenuUi::page_panel() {
     case 0: s += tab_general(); break;
     case 1: s += tab_controls(); break;
     case 2: s += tab_graphics(); break;
-    case 3: s += tab_sound(); break;
+    case kTabVr: s += tab_vr(); break;
+    case 4: s += tab_sound(); break;
     default: s += tab_mods(); break;
     }
     s += "</div><div id=\"pdesc\"><div id=\"pdesc-title\"></div><div id=\"pdesc-text\"></div><div "
          "id=\"pdesc-note\"></div></div></div><div id=\"pfoot\"><div id=\"phints\">";
-    if (!pads_.empty())
+    if (headset)
+        s += keycap("A") + hint(tr("Select")) + keycap("B") + hint(tr("Close")) + keycap("L") +
+             keycap("R") + hint(tr("Tabs"));
+    else if (!pads_.empty())
         s += glyph(kGlyphA) + hint(tr("Select")) + glyph(kGlyphB) + hint(tr("Close")) + glyph(kGlyphLB) +
              glyph(kGlyphRB) + hint(tr("Tabs"));
     else
@@ -1211,6 +1299,11 @@ void MenuUi::adjust(const std::string& key, int step) {
     } else if (key == "hud_layout") {
         draft_.set("hud_layout",
                    cycle({{"edges", ""}, {"center", ""}}, draft_.get("hud_layout", "edges"), step));
+    } else if (key == "vr_size" || key == "vr_distance") {
+        dream::host::VrView v;
+        vr_view(v);
+        const float now = key == "vr_size" ? v.size : v.distance;
+        vr_change(key, std::round(now * 10.0f + static_cast<float>(step)) / 10.0f);
     } else if (key == "rumble" || key == "volume") {
         const int v = std::clamp(draft_.get_int(key, 100) + step * 10, 0, 100);
         draft_.set(key, std::to_string(v));
@@ -1365,6 +1458,9 @@ void MenuUi::run_act(const std::string& act, Rml::Event* ev) {
         open_folder(texture_pack_dir(draft_.get("texture_pack"), config_dir_));
     } else if (kind == "open-mods") {
         open_folder(config_dir_ / "mods");
+    } else if (kind == "vr-recentre") {
+        if (host_.vr_recentre)
+            host_.vr_recentre();
     } else if (kind == "readme") {
         std::error_code ec;
         const auto local = cfg_.exe_dir / "README.md";
@@ -1730,6 +1826,10 @@ void MenuUi::tick() {
         toast_.clear();
         dirty_ = true;
     }
+    // The right stick moves the screen with the menu open: keep the numbers true.
+    dream::host::VrView v;
+    if (panel_ && tab_ == kTabVr && mode_ == Mode::InGame && vr_view(v) && v != vr_shown_)
+        dirty_ = true;
     if (dirty_)
         rebuild();
 }

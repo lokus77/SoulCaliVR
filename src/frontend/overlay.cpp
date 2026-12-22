@@ -350,6 +350,12 @@ struct Overlay::Impl {
                     dream::host::host_controls().reload_bindings();
             });
         };
+        host.vr_view = [](dream::host::VrView& v) {
+            const auto& hc = dream::host::host_controls();
+            return hc.vr_view && hc.vr_view(v);
+        };
+        host.set_vr_view = dream::host::host_controls().set_vr_view;
+        host.vr_recentre = dream::host::host_controls().vr_recentre;
         ui = std::make_unique<MenuUi>(cfg, Mode::InGame, host);
         if (!context || !ui->load(context, &err)) {
             std::fprintf(stderr, "overlay: %s\n", err.c_str());
@@ -736,6 +742,7 @@ bool Overlay::on_event(const void* sdl_event) {
     return impl_->on_event(*static_cast<const SDL_Event*>(sdl_event));
 }
 bool Overlay::is_open() const { return impl_->open.load(); }
+bool Overlay::menu_open() const { return impl_->open.load() && !impl_->hud_mode.load(); }
 void Overlay::draw(std::uint32_t* rgba, unsigned w, unsigned h, unsigned view_w, unsigned view_h) {
     impl_->draw(rgba, w, h, view_w, view_h);
 }

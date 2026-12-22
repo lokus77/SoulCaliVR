@@ -235,13 +235,6 @@
         {"How deep the 3D looks and how much the view shifts when you move your "
                           "head. Lower it if it tires your eyes.",
          "Cu\xC3\xA1nta profundidad tiene el 3D y cu\xC3\xA1nto cambia la vista al mover la cabeza. B\xC3\xA1jala si te cansa la vista."},
-        {"Also shows the game on a large virtual screen in a PC VR headset (OpenXR: "
-                      "Virtual Desktop, SteamVR, Quest Link, Pico Connect), played with its "
-                      "controllers.<br/><br/>Left stick and A B X Y as on the pad, triggers L and R, "
-                      "left menu button Start. Right stick: screen size and distance; click it to "
-                      "recentre.<br/><br/><b>3D</b>: the screen is a window with the fight in real depth; move "
-                      "your head to look around it. <b>Flat screen</b>: the plain picture.",
-         "Muestra tambi\xC3\xA9n el juego en una gran pantalla virtual dentro de un visor de PC VR (OpenXR: Virtual Desktop, SteamVR, Quest Link, Pico Connect), y se juega con sus mandos.<br/><br/>Stick izquierdo y A B X Y como en el mando, gatillos L y R, bot\xC3\xB3n de men\xC3\xBA izquierdo = Start. Stick derecho: tama\xC3\xB1o y distancia de la pantalla; p\xC3\xBAlsalo para recentrar.<br/><br/><b>3D</b>: la pantalla es una ventana con el combate en profundidad real; mueve la cabeza para mirar alrededor. <b>Pantalla plana</b>: la imagen normal."},
         {"Latency",
          "Latencia"},
         {"Standard",
@@ -320,3 +313,23 @@
         {"The language of these menus. The game's own text follows the console "
                       "language set in the port's configuration.",
          "El idioma de estos men\xC3\xBAs. Los textos del propio juego siguen el idioma de consola configurado en el port."},
+        {"Screen size",
+         "Tama\xC3\xB1o"},
+        {"The width of the screen in the headset. Also: right stick up and down, at any time.",
+         "El ancho de la pantalla en el visor. Tambi\xC3\xA9n: stick derecho arriba y abajo, en cualquier momento."},
+        {"Screen distance",
+         "Distancia"},
+        {"How far away the screen stands. Also: right stick left and right, at any time.",
+         "A qu\xC3\xA9 distancia est\xC3\xA1 la pantalla. Tambi\xC3\xA9n: stick derecho a izquierda y derecha, en cualquier momento."},
+        {"Recentre",
+         "Recentrar"},
+        {"Puts the screen straight in front of you. Also: click the right stick, at any time.",
+         "Coloca la pantalla justo delante de ti. Tambi\xC3\xA9n: pulsa el stick derecho, en cualquier momento."},
+        {"<b>3D</b>: the screen is a window with the fight in real depth; move your head to look around it.<br/><b>Flat screen</b>: the plain picture.",
+         "<b>3D</b>: la pantalla es una ventana con el combate en profundidad real; mueve la cabeza para mirar alrededor.<br/><b>Pantalla plana</b>: la imagen normal."},
+        {"<br/><b>Off</b>: from the next start.<br/><br/>Hold the left stick down for this menu. The game waits while it is open.",
+         "<br/><b>Desactivado</b>: desde el pr\xC3\xB3ximo arranque.<br/><br/>Mant\xC3\xA9n pulsado el stick izquierdo para abrir este men\xC3\xBA. El juego espera mientras est\xC3\xA1 abierto."},
+        {"Also shows the game on a large virtual screen in a PC VR headset (OpenXR), played with its controllers.<br/><br/>",
+         "Muestra tambi\xC3\xA9n el juego en una gran pantalla virtual dentro de un visor de PC VR (OpenXR), y se juega con sus mandos.<br/><br/>"},
+        {"<br/><br/>Hold the left stick down for this menu in the headset.",
+         "<br/><br/>En el visor, mant\xC3\xA9n pulsado el stick izquierdo para abrir este men\xC3\xBA."},
