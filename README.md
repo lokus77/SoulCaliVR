@@ -61,6 +61,7 @@ Hace falta Visual Studio 2022 con C++, LLVM (clang-cl), CMake, Ninja, el SDK de 
 ```powershell
 git clone --recurse-submodules https://github.com/lokus77/SoulCaliVR.git
 cd SoulCaliVR
+python dreamcomp/tools/dc.py deps      # descarga SDL3 y el cargador de OpenXR
 python dreamcomp/tools/dc.py setup . --disc "D:\discos\Soulcalibur (Europe) (En,Fr,De,Es).cue"
 python dreamcomp/tools/dc.py build .
 ```
