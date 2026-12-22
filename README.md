@@ -61,9 +61,12 @@ Hace falta Visual Studio 2022 con C++, LLVM (clang-cl), CMake, Ninja, el SDK de 
 ```powershell
 git clone --recurse-submodules https://github.com/lokus77/SoulCaliVR.git
 cd SoulCaliVR
-python dreamcomp/tools/dc.py setup . --disc "D:\discos\Soulcalibur (Europe) (EnFrDeEs).chd"
+python dreamcomp/tools/dc.py setup . --disc "D:\discos\Soulcalibur (Europe) (En,Fr,De,Es).cue"
 python dreamcomp/tools/dc.py build .
 ```
+
+Para compilar, usa el disco en `.cue` o `.gdi`; con `.chd` hace falta además `chdman` (de MAME).
+Para jugar sirven los tres.
 
 El resultado es `build\game\SoulCaliVR.exe`. `setup` saca de tu disco el ejecutable que se traduce;
 ni eso ni el código generado se suben nunca al repositorio.
