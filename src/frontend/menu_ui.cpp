@@ -489,7 +489,8 @@ void MenuUi::disc_picked(const std::string& path) {
     modal_open_ = true;
     if (c.status == DiscStatus::WrongRevision) {
         modal_ = {tr("Wrong release or revision"),
-                  file + tr(" is a different release or revision of ") + title() +
+                  file + tr(" is a different release or revision of ") +
+                      (game_.title.empty() ? title() : game_.title) +
                       tr(". This port is built for one exact version and cannot run another."),
                   tr("disc&#160;&#160;") + esc(c.found_sha1) + tr("<br/>expected&#160;&#160;") +
                       esc(c.expected_sha1)};
