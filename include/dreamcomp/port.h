@@ -30,6 +30,7 @@ class Settings;
 struct PortInfo {
     const char* id = nullptr;     // settings folder name, e.g. "soulcalibur"
     const char* title = nullptr;  // shown in the window title and menus
+    const char* author = nullptr; // set: bottom-left says "<title> <version> By <author>"
     unsigned players = 4;         // player cards in the Controls tab (1..4, Maple ports A-D)
 
     // Widescreen. Called every vblank on the guest thread with the target aspect ratio (4/3 means

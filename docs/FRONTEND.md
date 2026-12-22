@@ -157,6 +157,7 @@ over 20 ms 48 -> 4 after moving RmlUi off the game thread (the rest: first open,
 | What | How |
 |---|---|
 | Title, subtitle | `PortInfo::title` (else `[game] title`); `[game] product` / `region` |
+| Version line, bottom left | `dreamcomp <v> · <title> <v>`; with `PortInfo::author`, `<title> <v> By <author>` (the log keeps the first) |
 | Version | the port project's `VERSION` |
 | Art, colours | `dreamcomp_add_port(... LAUNCHER_DIR <dir>)`: `art.png` is drawn over the backdrop; `port.rcss` is linked after `dreamcomp.rcss` |
 | Icon | `dreamcomp_add_port(... ICON <png> ICON_ICO <ico>)`, see below |

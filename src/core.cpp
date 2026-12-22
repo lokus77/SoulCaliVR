@@ -74,6 +74,16 @@ std::string version_line() {
     return v;
 }
 
+// What the launcher and the menu show instead when the port is signed: "SoulCaliVR 0.3.3 By LoKuS".
+// The log keeps version_line(), which also names the dreamcomp it was built with.
+std::string signature() {
+    if (!g_port || !g_port->title || !g_port->author)
+        return version_line();
+    return std::string(g_port->title) +
+           (port_version_ref().empty() ? std::string() : " " + port_version_ref()) + " By " +
+           g_port->author;
+}
+
 // The log (docs/FRONTEND.md, "The log"). A double-clicked game has a console window of its own,
 // or none, and what it prints is lost when it closes: then everything goes to `log.txt` beside
 // the settings instead, the previous run's kept as `log-prev.txt`. Started from a terminal, or
@@ -496,7 +506,7 @@ public:
         ctx.exe_dir = exe_dir(args[0]);
         ctx.screenshot = shot;
         ctx.tab = tab;
-        ctx.version = version_line();
+        ctx.version = signature();
         if (const auto x = size.find('x'); x != std::string::npos) {
             ctx.width = std::clamp(std::atoi(size.c_str()), 640, 7680);
             ctx.height = std::clamp(std::atoi(size.c_str() + x + 1), 360, 4320);
@@ -806,7 +816,7 @@ public:
             oc.port = g_port;
             oc.config = config_path_;
             oc.exe_dir = exe_dir_;
-            oc.version = version_line();
+            oc.version = signature();
             oc.applied = [this] { apply_live(); };
             // The F1 HUD editor (src/frontend/hud_editor.cpp). hud_edit and hud_save are run on
             // the game thread by the overlay (posted), the snapshot is handed over under a mutex.
