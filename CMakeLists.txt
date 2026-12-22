@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
-project(soulcalibur_recomp VERSION 0.3.3 LANGUAGES C CXX)
+project(SoulCaliVR VERSION 0.3.3 LANGUAGES C CXX)
 
-# Soulcalibur (Dreamcast, USA) as a native PC port, built with dreamcomp.
+# SoulCaliVR: Soulcalibur (Dreamcast, Europe) as a native PC and PCVR port, built with dreamcomp.
 # dreamcomp is the `dreamcomp/` submodule; a local checkout elsewhere can be used instead with
 # -DDREAMCOMP_DIR=<path> (tools/dc.py passes the checkout it lives in).
 set(DREAMCOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dreamcomp" CACHE PATH "dreamcomp checkout")
