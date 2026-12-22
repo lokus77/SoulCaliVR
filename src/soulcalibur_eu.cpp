@@ -1,12 +1,15 @@
 // Soulcalibur (Europe, T1401D V1.001): what this port tells dreamcomp. The USA port's
 // enhancements (widescreen, idle-loop skip) use USA addresses and are not carried over until their
 // PAL counterparts are measured.
+#include "dreamcomp/hook.h"
 #include "dreamcomp/port.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
+#include "dream/render/immersive.h"
 #include "dream/runtime/host_ext.h"
 #include "dream/runtime/system.h"
 
@@ -38,14 +41,95 @@ void hit_vibration(dream::System& sys, dreamcomp::Settings&) {
     }
 }
 
+// The game's camera, for the immersive VR view (measured 2026-12-22). The screen structure holds
+// the centre (+8, +12), the focal length in pixels (+16, with the angle, 55 degrees, after it) and
+// a scale for x and y (+24, +28); the scale is where the USA port's widescreen value is, 0x6F510
+// further on. The view matrix (row vectors; x right, y down, z forward; metres) is the one each
+// display list was made with, read when its render starts. The scale is in it: its x and y rows are
+// as long as the scale that list was made with, while the structure already holds the next one's.
+constexpr std::uint32_t kScreen = 0x2D6120, kView = 0x2D6274;
+// Opened, the game sends about 158 by 151 degrees, seen from kBack metres behind its camera: it
+// drops whole floor tiles that reach behind the point it draws from, which is where the player is.
+constexpr float kOpen = 0.1f, kBack = 10.0f;
+bool g_open = false;
+float g_camera_at[3];  // what set_view was given, and where
+std::uint32_t g_matrix = 0;
+
+float ram_float(dream::System& sys, std::uint32_t at) {
+    float f;
+    std::memcpy(&f, sys.memory.ram() + at, sizeof f);
+    return f;
+}
+
+bool camera(dream::System& sys, dream::render::WorldCamera& out) {
+    dream::render::WorldCamera c;
+    c.cx = ram_float(sys, kScreen + 8);
+    c.cy = ram_float(sys, kScreen + 12);
+    c.focal = ram_float(sys, kScreen + 16);
+    if (!(c.focal > 50.0f && c.focal < 5000.0f && c.cx >= 0.0f && c.cx <= 640.0f && c.cy >= 0.0f && c.cy <= 480.0f))
+        return false;
+    for (unsigned row = 0; row < 3; ++row) {
+        float n = 0.0f;
+        for (unsigned k = 0; k < 4; ++k) {
+            const float v = ram_float(sys, kView + (k * 4 + row) * 4);
+            if (!std::isfinite(v))
+                return false;
+            c.view[row * 4 + k] = v;
+            n += k < 3 ? v * v : 0.0f;
+        }
+        n = std::sqrt(n);
+        if (row == 2 ? std::fabs(n - 1.0f) > 0.01f : !(n > 0.01f && n < 10.0f))
+            return false;
+        for (unsigned k = 0; k < 4; ++k) c.view[row * 4 + k] /= n;
+        if (row < 2)
+            (row == 0 ? c.sx : c.sy) = std::fabs(n - 1.0f) < 0.005f ? 1.0f : n;
+    }
+    c.back = c.sx < 0.5f ? kBack : 0.0f;
+    out = c;
+    return true;
+}
+
+void open_view(dream::System& sys, bool on) {
+    g_open = on;  // set_view opens it; only the way back is done here too, for screens without a view
+    const float one = 1.0f;
+    for (std::uint32_t at : {kScreen + 24, kScreen + 28})
+        if (!on && ram_float(sys, at) == kOpen)
+            std::memcpy(sys.memory.ram() + at, &one, sizeof one);
+}
+
 const dreamcomp::PortInfo kInfo = [] {
     dreamcomp::PortInfo p;
     p.id = "soulcalibur_eu";
     p.title = "Soulcalibur (Europe)";
     p.players = 2;
     p.on_vblank = &hit_vibration;
+    p.camera = &camera;
+    p.open_view = &open_view;
     return p;
 }();
 dreamcomp::RegisterPort g_register(kInfo);
 
 }  // namespace
+
+// set_view(matrix), once a frame before the scene is drawn: r4 is the camera to world (row vectors,
+// forward in the third column, the position in the fourth row), from which it works out the
+// matrices everything 3D is drawn with. The game's own copy is put back afterwards.
+DC_HOOK_ENTRY(set_view) {
+    if (!g_open)
+        return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        const std::uint32_t at = c.r[4] + 48 + 4 * i;
+        g_camera_at[i] = dreamcomp::read_f32(m, at);
+        dreamcomp::write_f32(m, at,
+                             g_camera_at[i] - kBack * dreamcomp::read_f32(m, c.r[4] + 8 + 16 * i));
+    }
+    g_matrix = c.r[4];
+    dreamcomp::write_f32(m, 0x8C000000 + kScreen + 24, kOpen);
+    dreamcomp::write_f32(m, 0x8C000000 + kScreen + 28, kOpen);
+    return false;
+}
+DC_HOOK_EXIT(set_view) {
+    for (unsigned i = 0; g_matrix && i < 3; ++i)
+        dreamcomp::write_f32(m, g_matrix + 48 + 4 * i, g_camera_at[i]);
+    g_matrix = 0;
+}

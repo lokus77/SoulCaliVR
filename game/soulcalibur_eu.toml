@@ -46,3 +46,7 @@ dest = 0x8C000600
 extra = [0x0C0D8F18,
          # Scripted arcade fight (windowed, 5500 frames): 0x0C06BFC0 (4897 calls), memory card (1 each).
          0x0C06BFC0, 0x0C29E1C6, 0x0C29E1D0, 0x0C29E298, 0x0C29E2AA]
+
+# Function hooks (dreamcomp/docs/HOOKS.md).
+[hooks]
+0x8C03F3A0 = "set_view"   # the camera of the scene about to be drawn: the immersive VR view
