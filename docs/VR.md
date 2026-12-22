@@ -99,6 +99,15 @@ the top 36 % of the depth range, and the scene stays below it. Lists are cut wit
 cuts them in the game's pixels (`v_screen`). In 0.3.0 both were wrong: pause > Options showed the
 pause menu's text through it, and the command list showed a fifth row over its footer.
 
+**Faces torn apart (fixed 2026-12-22).** Vertices that hang from several bones are summed with weights whose
+low 16 bits hold the vertex's number, so they add up to 1 +- 0.004. The vertex slides along the line of sight by that
+share of its distance: 8 mm from the game's camera, up to 43 mm from 10 m behind it. Teeth and the far side of the head
+came through the face. The EU port keeps the real sum of each vertex's weights (hook `skin`, `0x8C03D300`) and
+divides by it before projection (`project_skin`, `0x8C03D378`), only while the view is open. Same frame
+against the ordinary view: the fighters' vertices went from up to 35 mm off to mostly under 10 mm (the ordinary view's own error).
+Looked at before and after: Kilik, Sophitia, Taki, both men in the Takamatsu and Money Pit intros.
+The ordinary view's list and picture are byte-identical.
+
 **Negative result.** With the view open, the scripted fight does not play out as without it (same clock
 and frame count, other moves). Read as the effects drawing more random numbers when more of them are visible; not proven.
 
