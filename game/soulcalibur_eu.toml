@@ -1,0 +1,48 @@
+# Soulcalibur (Europe) (En,Fr,De,Es), T1401D V1.001 (1999-10-27) -- dreamcomp game config.
+# Format: dreamcomp/engine/docs/game-config.md. Started from the USA port (soulcalibur-recomp); the
+# USA addresses (hooks, widescreen, extra functions) do not apply to this executable and are left
+# out until measured on this one. Nothing from the disc itself is ever committed.
+
+[game]
+id = "soulcalibur_eu"
+title = "Soulcalibur (Europe)"
+region = "Europe"
+product = "T1401D"
+# Console language written into the synthesised flash: Japanese, English, German, French,
+# Spanish, Italian. The PAL release picks its text language from it. --language overrides it.
+language = "Spanish"
+
+[disc]
+# SHA-1 of the plain 1ST_READ.BIN (4,135,556 bytes) of the Redump PAL image.
+sha1_1st_read = "f3383ce4e23b399662933931c73f3665c47d3eec"
+
+[binary]
+path = "extracted/fs/1ST_READ.BIN"   # written by `tools/dc.py setup`, git-ignored
+load_address = 0x8C010000
+link_address = 0x0C010000
+entry = 0x8C010000
+
+# Katana exception/interrupt stubs copied below the load address (VBR 0x8C000000); found with
+# --suggest-config, as in the USA port (10571 untranslated calls in 1800 frames before).
+[[relocations]]  # RAM 0x8c00007c reproduces image 0x0c2b60c8 for 52 bytes
+source = 0x0C2B60C8
+size = 0x34
+dest = 0x8C00007C
+[[relocations]]  # RAM 0x8c000100 reproduces image 0x0c2b0878 for 56 bytes
+source = 0x0C2B0878
+size = 0x38
+dest = 0x8C000100
+[[relocations]]  # RAM 0x8c000400 reproduces image 0x0c2b0878 for 56 bytes
+source = 0x0C2B0878
+size = 0x38
+dest = 0x8C000400
+[[relocations]]  # RAM 0x8c000600 reproduces image 0x0c2b08ac for 56 bytes
+source = 0x0C2B08AC
+size = 0x38
+dest = 0x8C000600
+
+# Reached at character select (scripted Start presses, 2026-12-22); --suggest-config.
+[functions]
+extra = [0x0C0D8F18,
+         # Scripted arcade fight (windowed, 5500 frames): 0x0C06BFC0 (4897 calls), memory card (1 each).
+         0x0C06BFC0, 0x0C29E1C6, 0x0C29E1D0, 0x0C29E298, 0x0C29E2AA]
