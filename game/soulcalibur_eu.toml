@@ -50,3 +50,5 @@ extra = [0x0C0D8F18,
 # Function hooks (dreamcomp/docs/HOOKS.md).
 [hooks]
 0x8C03F3A0 = "set_view"   # the camera of the scene about to be drawn: the immersive VR view
+0x8C03D300 = "skin@entry"          # one bone's share of the vertices: their weights, for the same view
+0x8C03D378 = "project_skin@entry"  # those vertices, finished, about to be projected

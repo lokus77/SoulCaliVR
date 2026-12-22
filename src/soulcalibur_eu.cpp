@@ -56,6 +56,15 @@ bool g_open = false;
 float g_camera_at[3];  // what set_view was given, and where
 std::uint32_t g_matrix = 0;
 
+// Where a vertex hangs from several bones the game adds up its place seen from each, times a
+// weight. The weight's low 16 bits hold the vertex's number, so the weights add up to 1 give or take
+// 0.004, and the vertex slides along the line of sight by that much of its distance: 8 mm, never
+// noticed, from the game's camera, but 40 mm from kBack behind it, with faces and shoulders torn.
+// So the real sums are kept, and divided by before the vertices are projected.
+constexpr unsigned kSkinned = 4096;  // the number has 12 bits
+float g_weight[kSkinned];
+std::uint32_t g_skin = 0;  // the buffer they are for
+
 float ram_float(dream::System& sys, std::uint32_t at) {
     float f;
     std::memcpy(&f, sys.memory.ram() + at, sizeof f);
@@ -148,4 +157,40 @@ DC_HOOK_EXIT(set_view) {
     for (unsigned i = 0; g_matrix && i < 3; ++i)
         dreamcomp::write_f32(m, g_matrix + 48 + 4 * i, g_camera_at[i]);
     g_matrix = 0;
+}
+
+// skin(r4 = buffer of 16-byte vertices, r5 = one bone's part): how many vertices it starts and how
+// many it adds to (two halfwords), then where they are: x, y, z times the weight, and the weight.
+// Those it starts are consecutive in the buffer; those it adds to each say their number.
+DC_HOOK_ENTRY(skin) {
+    if (!g_open)
+        return false;
+    g_skin = c.r[4];
+    const int starts = static_cast<std::int16_t>(m.read16(c.r[5]));
+    const int adds = static_cast<std::int16_t>(m.read16(c.r[5] + 2));
+    std::uint32_t at = m.read32(c.r[5] + 4) + 12;
+    std::uint32_t n = starts > 0 ? m.read16(at) : 0u;
+    for (int i = 0; i < starts; ++i, at += 16, ++n)
+        g_weight[n % kSkinned] = dreamcomp::read_f32(m, at);
+    for (int i = 0; i < adds; ++i, at += 16)
+        g_weight[m.read16(at) % kSkinned] += dreamcomp::read_f32(m, at);
+    return false;
+}
+
+// project(r4 = the same buffer, r5 = vertices), once every bone has added its part.
+DC_HOOK_ENTRY(project_skin) {
+    if (!g_open || c.r[4] != g_skin)
+        return false;
+    g_skin = 0;
+    const unsigned count = std::min<std::uint32_t>(c.r[5], kSkinned);
+    for (unsigned i = 0; i < count; ++i) {
+        const float w = g_weight[i];
+        if (w == 1.0f || !(std::fabs(w - 1.0f) < 0.05f))
+            continue;
+        for (unsigned k = 0; k < 3; ++k) {
+            const std::uint32_t at = c.r[4] + 16 * i + 4 * k;
+            dreamcomp::write_f32(m, at, dreamcomp::read_f32(m, at) / w);
+        }
+    }
+    return false;
 }
