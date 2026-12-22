@@ -108,9 +108,13 @@ struct VrView {
     // The game's world around the player instead of a screen; needs a title that gives its camera
     // (can_immerse, set by the launcher). follow: move with the game's camera, not in steps.
     bool immerse = false, follow = false, can_immerse = false;
+    // A picture for each refresh of the headset, instead of the game's 60 a second.
+    bool smooth = true;
+    float hz = 0.0f;  // the headset's rate, 0 while unknown; not part of the view
     bool operator==(const VrView& o) const noexcept {
         return size == o.size && distance == o.distance && depth == o.depth && stereo == o.stereo &&
-               immerse == o.immerse && follow == o.follow && can_immerse == o.can_immerse;
+               immerse == o.immerse && follow == o.follow && can_immerse == o.can_immerse &&
+               smooth == o.smooth;
     }
     bool operator!=(const VrView& o) const noexcept { return !(*this == o); }
 };

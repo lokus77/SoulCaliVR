@@ -343,7 +343,7 @@ public:
             const std::string key = kv.substr(0, eq);
             if (eq != std::string::npos &&
                 (key == "texture_pack" || key == "dump_textures" || key == "aspect" ||
-                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "vr_camera" || key == "vr_pad" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
+                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "vr_camera" || key == "vr_rate" || key == "vr_pad" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
                  key == "fps" || key == "frame_timing" || key == "latency"))
                 g_settings.set(key, kv.substr(eq + 1));
         }
@@ -374,7 +374,8 @@ public:
             args.push_back("--fullscreen");
         // PCVR (engine vk/xr.h): the picture also on a virtual screen in an OpenXR headset.
         // vr: false, true (stereoscopic 3D), flat or immersive; vr_depth: percent; vr_size,
-        // vr_distance: metres; vr_camera (immersive): follow (default) or steps.
+        // vr_distance: metres; vr_camera (immersive): follow (default) or steps;
+        // vr_rate: headset (default: a picture per refresh of the headset) or game (60).
         const bool vr_flat = g_settings.get("vr") == "flat";
         const bool vr_immersive = g_settings.get("vr") == "immersive";
         if (vr_on_setting() && !has_flag(args, "--vr") && !has_flag(args, "--vr-preview"))
@@ -383,6 +384,8 @@ public:
             args.push_back("--vr-immersive");
         if (g_settings.get("vr_camera") != "steps" && !has_flag(args, "--vr-follow"))
             args.push_back("--vr-follow");
+        if (g_settings.get("vr_rate") == "game" && !has_flag(args, "--vr-game-rate"))
+            args.push_back("--vr-game-rate");
         if (vr_flat && !has_flag(args, "--vr-flat"))
             args.push_back("--vr-flat");
         for (const auto& [key, flag] : {std::pair{"vr_depth", "--vr-depth"},
@@ -939,6 +942,10 @@ public:
         if (v.follow != vr_kept_.follow) {
             file.set("vr_camera", v.follow ? "follow" : "steps");
             g_settings.set("vr_camera", v.follow ? "follow" : "steps");
+        }
+        if (v.smooth != vr_kept_.smooth) {
+            file.set("vr_rate", v.smooth ? "headset" : "game");
+            g_settings.set("vr_rate", v.smooth ? "headset" : "game");
         }
         vr_kept_ = v;
         if (!file.save())

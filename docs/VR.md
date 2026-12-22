@@ -1,8 +1,8 @@
 # PCVR (OpenXR)
 
 Setting `vr` (menu: VR, VR mode): `false`, `true` (3D, default when on), `flat` or
-`immersive` (titles that support it: Soulcalibur EU); `vr_camera` `follow` (default) or `steps`; `vr_depth`
-in percent; `vr_size` and `vr_distance` in metres (menu: VR tab). Flags: `--vr`, `--vr-flat`, `--vr-immersive`, `--vr-follow`, `--vr-depth N`, `--vr-distance M`,
+`immersive` (titles that support it: Soulcalibur EU); `vr_camera` `follow` (default) or `steps`; `vr_rate` `headset` (default) or
+`game`; `vr_depth` in percent; `vr_size` and `vr_distance` in metres (menu: VR tab). Flags: `--vr`, `--vr-flat`, `--vr-immersive`, `--vr-follow`, `--vr-game-rate`, `--vr-depth N`, `--vr-distance M`,
 `--vr-size M`. The monitor window stays as it is. Controls: `vk/xr.h`.
 
 ## How the 3D works
@@ -29,6 +29,35 @@ Rules measured on Soulcalibur (EU, fight frame 3000): characters at 1/w 0.24-0.3
   characters agrees with the stereo. Fades, backdrops and overlay layers stay on the glass.
 - Under 200 3D vertices, or a mesh over 20x farther than the 2D layers (character select): the
   whole frame is 2D, on the glass.
+
+## The headset's own rate (72, 80, 90, 120 Hz)
+
+`vr_rate = headset` (menu: VR, Smoothness; at once): one picture per refresh of the headset, whatever its
+rate, in every VR mode. The game stays at 60 Hz. The rate itself is set in the headset's software (Virtual
+Desktop); the log says `xr: headset at N Hz`. Before, at 90 Hz one picture in three was shown twice.
+
+| Step | Where |
+|---|---|
+| Which moments need a picture, and how far between the last two game frames each lies | `HeadsetClock`, `headset_clock.h` |
+| The game in between: fighters blended in space, in metres, seen from the newer camera, so what stands still does not move | `WorldBlender`, `interpolate.h`; screen modes use `blend_frames()` |
+| The eyes where they will be at that moment | `XrScreen::beat()`, `eyes_at()` |
+| Drawn by the game thread, right after the game's frame, for a given moment | `Live::draw_paced()`, `when` in `publish_*()` |
+
+Cost: one game frame of delay (16.7 ms) plus a margin of 3 to 12 ms that grows when pictures come late.
+`vr_rate = game` is the old path. Movies and other frames read from video memory go out as they come.
+Tests: `test_headset_rate.cpp`.
+
+Measured 2026-12-22 with the pretend runtime (RTX 4070 Ti, scripted fight, real speed):
+
+| | Pictures on time | Repeated in 23 steps of a camera move | Game thread per game frame |
+|---|---|---|---|
+| Immersive, 72 Hz | 3700 of 3716 | 0 | 1.1 ms |
+| Immersive, 90 Hz | 4627 of 4647 | 0 | 1.3 ms |
+| 3D screen, 90 Hz | 4533 of 4550 | 0 | 1.1 ms |
+| Flat, 120 Hz (menus) | 3392 of 3408 | 0 | 1.8 ms (with validation) |
+| `game`, 90 Hz | - | 7 | - |
+
+The late ones fall in loading screens and the first fight's texture uploads. Same validation messages as before.
 
 ## Immersive mode
 
@@ -164,6 +193,8 @@ validation messages.
   from the game's view is missing (black); so is what is behind the player beyond 10 m.
 - The virtual screen, the 3D mode, vibration and the menu work on a headset (user report, 2026-12-22). Not measured:
   latency, long-session comfort, each controller binding, runtimes other than the user's.
-- The eyes are drawn at the game's 60 Hz; the compositor re-projects the screen, not the parallax.
+- The headset's own rate has not been tried on a real headset: smoothness, delay and the load there are
+  not known. With `vr_rate = game` the eyes are drawn at 60 Hz, and the compositor re-projects the screen,
+  not the parallax.
 - The game's culling limits how far to the side one can look. Frames read from video memory
   (movies) are flat.

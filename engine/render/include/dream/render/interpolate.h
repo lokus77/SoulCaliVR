@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "dream/render/display_list.h"
+#include "dream/render/immersive.h"
 
 namespace dream::render {
 
@@ -49,5 +50,35 @@ struct BlendStats {
 // leaves `out` equal to `newer`) on a camera cut. `pairs` is scratch storage, kept by the caller.
 bool blend_frames(const Frame& older, const Frame& newer, const BlendOptions& opt,
                   std::vector<StripPair>& pairs, Frame& out, BlendStats& stats);
+
+// The same for a scene whose cameras are known (immersive.h, after open_out()). The older frame's
+// strips are first seen from the newer frame's camera, so whatever stands still in the world does not
+// move at all, and what is left is the movement of the fighters: blended in space, in metres. A strip
+// with a vertex moving further than `max_metres` is left as in `newer`, as are those with no pair,
+// which stay in their right place too. `out` is drawn with the newer camera and plan.
+struct WorldBlend {
+    float t = 0.5f;
+    unsigned window = 8;
+    float max_metres = 0.7f;   // per game frame
+    float max_jump = 64.0f;    // on the HUD's panel, guest px
+    float cut_metres = 1.0f;   // the camera itself moving further: a cut, no blending
+};
+// Pairs once for several values of t.
+class WorldBlender {
+public:
+    // False on a cut. The three must stay alive while blend() is called.
+    bool prepare(const Frame& older, const WorldCamera& older_cam, const Frame& newer,
+                 const WorldCamera& newer_cam, const WorldPlan& newer_plan, const WorldBlend& opt);
+    void blend(float t, Frame& out) const;
+    BlendStats stats;
+
+private:
+    struct Move { std::uint32_t vertex; float x, y, z; };  // the older position, in the newer view
+    const Frame* newer_ = nullptr;
+    WorldCamera cam_;
+    std::vector<StripPair> pairs_;
+    std::vector<Move> space_, flat_;                        // blended in space; on the panel
+    std::vector<ModifierTriangle> shadows_;                 // the older ones, or empty
+};
 
 }  // namespace dream::render

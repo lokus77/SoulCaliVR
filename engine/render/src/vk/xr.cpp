@@ -18,14 +18,17 @@ bool XrScreen::start(Context&, std::uint32_t, std::uint32_t, std::string& error)
     return false;
 }
 void XrScreen::stop() {}
-void XrScreen::publish_image(VkImage, VkImageLayout, std::uint32_t, std::uint32_t) {}
+void XrScreen::publish_image(VkImage, VkImageLayout, std::uint32_t, std::uint32_t, std::int64_t) {}
+bool XrScreen::beat(HeadsetBeat&) const { return false; }
+bool XrScreen::eyes_at(std::int64_t, StereoEye*, Eyes&) const { return false; }
+void XrScreen::picture_count(std::uint64_t& a, std::uint64_t& b) const { a = b = 0; }
 void XrScreen::publish_pixels(const std::uint32_t*, std::uint32_t, std::uint32_t) {}
 bool XrScreen::eye_views(StereoEye*) const { return false; }
-void XrScreen::publish_stereo(VkImage, VkImage, std::uint32_t, std::uint32_t) {}
+void XrScreen::publish_stereo(VkImage, VkImage, std::uint32_t, std::uint32_t, std::int64_t) {}
 std::uint32_t XrScreen::eye_width() const noexcept { return 0; }
 std::uint32_t XrScreen::eye_height() const noexcept { return 0; }
 bool XrScreen::world_eyes(Eyes&) const { return false; }
-void XrScreen::publish_world(VkImage, VkImage, std::uint32_t, std::uint32_t, const Eyes&) {}
+void XrScreen::publish_world(VkImage, VkImage, std::uint32_t, std::uint32_t, const Eyes&, std::int64_t) {}
 void XrScreen::rumble(float, unsigned) {}
 void XrScreen::publish_menu(const std::uint32_t*, std::uint32_t, std::uint32_t) {}
 void XrScreen::hide_menu() {}
@@ -66,7 +69,9 @@ namespace dream::render::vk {
 
 namespace {
 
-constexpr int kSlots = 3;
+// Pictures by the headset's clock wait their turn: up to four at 120 Hz. Those past the third are
+// made when first needed.
+constexpr int kSlots = 8, kFirstSlots = 3;
 // Only copied from and to; sampled because AttachmentImage makes a view, which needs some use.
 constexpr VkImageUsageFlags kMailUsage =
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -153,8 +158,9 @@ struct XrScreen::Impl {
     VkFormat sc_format = VK_FORMAT_UNDEFINED;  // the swapchains'
     VkFormat mail_format = VK_FORMAT_R8G8B8A8_UNORM;
 
-    // The mailbox: the game thread writes a slot that is neither the latest nor being read, then
-    // makes it the latest; the frame thread copies the latest into the swapchain.
+    // The mailbox: the game thread writes a slot that is neither waiting nor being read, then queues
+    // it; the frame thread copies the newest one due into the swapchain. One without a moment of its
+    // own replaces all that wait.
     struct Slot {
         AttachmentImage image;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -162,13 +168,18 @@ struct XrScreen::Impl {
         HostBuffer staging;       // publish_pixels
         AttachmentImage upload;   // publish_pixels: the host frame at its own size
         std::uint32_t up_w = 0, up_h = 0;
+        bool queued = false;      // published, not taken yet
+        std::uint64_t seq = 0;
+        XrTime when = 0;          // the moment it is for; 0: as soon as possible
         bool stereo = false;      // left and right halves hold an eye each; else only the left
         bool world = false;       // they are views of the world, drawn for `eyes`
         Eyes eyes;
     } slots[kSlots];
     std::mutex mail_mutex;
-    int latest = -1, reading = -1;
+    int reading = -1;
     std::uint64_t seq = 0;
+    std::int64_t timed_at = 0;             // steady clock: the last picture with a moment
+    std::uint64_t hits = 0, misses = 0;    // moments of that kind that had theirs, or not
     float aspect = 4.0f / 3.0f;
     VkCommandPool game_pool = VK_NULL_HANDLE;
 
@@ -181,7 +192,6 @@ struct XrScreen::Impl {
     std::atomic<bool> exit_requested{false};
     bool running = false;   // session begun
     bool released_once = false;
-    std::uint64_t copied_seq = 0;
     bool centred = false;
     XrPosef screen_pose{{0, 0, 0, 1}, {0, 0, -2.5f}};
     bool recentre_was = false;
@@ -493,23 +503,30 @@ struct XrScreen::Impl {
         return {head_pos.x - std::sin(yaw_) * d, head_pos.y, head_pos.z - std::cos(yaw_) * d};
     }
 
-    // Locates the eyes and expresses them in the window's own terms. The picture drawn from them
-    // is on the display about one game frame and a bit after this headset frame, so that is the
-    // moment asked for.
-    void locate_eyes(XrTime display_time) {
+    // Where the player and the screen are: the frame thread's, copied for the game thread.
+    struct Placed {
+        float yaw = 0.0f;
+        XrVector3f head{0, 0, 0}, screen{0, 0, -2.5f};
+        bool ok = false;
+    } placed;  // eye_mutex
+
+    // Locates the eyes at a moment and expresses them in the window's own terms. Any thread.
+    bool locate_eyes(XrTime display_time, const Placed& at, StereoEye out[2], Eyes& we) {
+        const float yaw_ = at.yaw;
+        const XrVector3f &head_pos = at.head, &screen_at = at.screen;
         XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
         li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        li.displayTime = display_time + 22'000'000;
+        li.displayTime = display_time;
         li.space = local;
         XrViewState vs{XR_TYPE_VIEW_STATE};
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
         std::uint32_t n = 0;
         if (XR_FAILED(xrLocateViews(session, &li, &vs, 2, &n, views)) || n != 2)
-            return;
+            return false;
         const XrViewStateFlags need =
             XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
         if ((vs.viewStateFlags & need) != need)
-            return;
+            return false;
         float a;
         {
             std::lock_guard<std::mutex> lock(mail_mutex);
@@ -518,11 +535,9 @@ struct XrScreen::Impl {
         const float half_w = *screen_width * 0.5f, half_h = half_w / a;
         const float c = std::cos(yaw_), s = std::sin(yaw_);
         const float strength = std::clamp(depth->load(), 0.0f, 3.0f);
-        StereoEye out[2];
         for (int i = 0; i < 2; ++i) {
             const XrVector3f& p = views[i].pose.position;
-            const float dx = p.x - screen_pose.position.x, dy = p.y - screen_pose.position.y,
-                        dz = p.z - screen_pose.position.z;
+            const float dx = p.x - screen_at.x, dy = p.y - screen_at.y, dz = p.z - screen_at.z;
             // The window's right is (cos, 0, -sin) of its yaw, and it faces (sin, 0, cos).
             const float right = dx * c - dz * s, back = dx * s + dz * c;
             out[i].x = strength * right / half_w;
@@ -530,7 +545,6 @@ struct XrScreen::Impl {
             // Never through the glass.
             out[i].r = std::max(0.2f, 1.0f + strength * (back / *distance - 1.0f));
         }
-        Eyes we;
         for (int i = 0; i < 2; ++i) {
             const XrPosef& p = views[i].pose;
             const XrFovf& f = views[i].fov;
@@ -556,7 +570,19 @@ struct XrScreen::Impl {
             v.up = std::tan(f.angleUp);
             v.down = std::tan(f.angleDown);
         }
+        return true;
+    }
+    // For a game that draws at its own rate. The picture drawn from them is on the display about one
+    // game frame and a bit after this headset frame, so that is the moment asked for. Frame thread.
+    void place_eyes(XrTime display_time) {
+        const Placed at{yaw_, head_pos, screen_pose.position, true};
+        StereoEye out[2];
+        Eyes we;
+        const bool ok = locate_eyes(display_time + 22'000'000, at, out, we);
         std::lock_guard<std::mutex> lock(eye_mutex);
+        placed = at;
+        if (!ok)
+            return;
         world_eyes = we;
         eyes[0] = out[0];
         eyes[1] = out[1];
@@ -673,24 +699,39 @@ struct XrScreen::Impl {
         return ok;
     }
 
-    // Copies the latest published frame into a swapchain image. Frame thread.
-    bool copy_latest() {
-        int s;
-        bool stereo, world;
+    // Takes the newest picture due at `display` and copies it into a swapchain image. Frame thread.
+    bool copy_latest(XrTime display, XrDuration period) {
+        int s = -1;
+        bool stereo = false, world = false;
         Eyes drawn_for;
         {
             std::lock_guard<std::mutex> lock(mail_mutex);
-            if (latest < 0 || seq == copied_seq)
-                return released_once;  // nothing new: the last released image stays up
-            s = latest;
-            reading = s;
-            copied_seq = seq;
-            stereo = slots[s].stereo;
-            world = slots[s].world;
-            drawn_for = slots[s].eyes;
+            for (int i = 0; i < kSlots; ++i) {
+                const Slot& sl = slots[i];
+                // One absurdly far ahead (the runtime's clock jumped) is not waited for.
+                const bool due = sl.when == 0 || sl.when <= display + period / 2 ||
+                                 sl.when > display + 200'000'000;
+                if (sl.queued && due && (s < 0 || sl.seq > slots[s].seq))
+                    s = i;
+            }
+            if (s >= 0) {
+                for (Slot& sl : slots)
+                    if (sl.queued && sl.seq < slots[s].seq)
+                        sl.queued = false;
+                slots[s].queued = false;
+                shown_when = slots[s].when;
+                reading = s;
+                stereo = slots[s].stereo;
+                world = slots[s].world;
+                drawn_for = slots[s].eyes;
+            }
+            // Late: the game is sending pictures by the clock and this moment has none.
+            if (shown_when != 0 && steady_ns() - timed_at < 50'000'000)
+                ++(shown_when >= display - period / 2 ? hits : misses);
         }
-        VkDevice dev = ctx->device();
-        vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, 1'000'000'000ull);
+        if (s < 0)
+            return released_once;  // nothing new: the last released image stays up
+        vkWaitForFences(ctx->device(), 1, &slots[s].fence, VK_TRUE, 1'000'000'000ull);
 
         if (fill_image(swapchain, sc_images, [&](VkCommandBuffer cmd, VkImage dst) {
             VkImageCopy region{};
@@ -711,6 +752,47 @@ struct XrScreen::Impl {
         }
         return released_once;
     }
+    XrTime shown_when = 0;  // frame thread
+
+    static std::int64_t steady_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    // The headset's rhythm, from the pictures it really asks for. Frame thread.
+    void note_beat(const XrFrameState& fs) {
+        const std::int64_t now = steady_ns();
+        std::lock_guard<std::mutex> lock(eye_mutex);
+        const std::int64_t step = fs.predictedDisplayTime - beat.display;
+        const XrDuration p = fs.predictedDisplayPeriod;
+        // The usual step: a runtime may ask for every other one. The median of the last nine.
+        if (beat.display && step > p / 2 && step < p * 4)
+            steps[step_count++ % kSteps] = step;
+        std::int64_t period = p;
+        if (step_count >= kSteps) {
+            std::int64_t sorted[kSteps];
+            std::copy_n(steps, kSteps, sorted);
+            std::nth_element(sorted, sorted + kSteps / 2, sorted + kSteps);
+            period = sorted[kSteps / 2];
+        }
+        const std::int64_t offset = fs.predictedDisplayTime - now;
+        const bool jumped = std::abs(offset - beat.offset) > 30'000'000;
+        beat.offset = jumped ? offset : beat.offset + (offset - beat.offset) / 16;
+        beat.display = fs.predictedDisplayTime;
+        beat.period = period;
+        beat_at = now;
+        const int hz = period > 0 ? static_cast<int>(1e9 / static_cast<double>(period) + 0.5) : 0;
+        if (step_count >= kSteps && std::abs(hz - said_hz) > 1) {
+            said_hz = hz;
+            std::printf("xr: headset at %d Hz\n", hz);
+        }
+    }
+    static constexpr unsigned kSteps = 9;
+    std::int64_t steps[kSteps]{};
+    unsigned step_count = 0;
+    int said_hz = 0;
+    HeadsetBeat beat;          // eye_mutex
+    std::int64_t beat_at = 0;  // eye_mutex; steady clock
 
     void handle_events() {
         XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -776,6 +858,7 @@ struct XrScreen::Impl {
                 std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
                 xrBeginFrame(session, &bi);
             }
+            note_beat(fs);
             const auto now = std::chrono::steady_clock::now();
             const float dt = std::chrono::duration<float>(now - last).count();
             last = now;
@@ -790,7 +873,7 @@ struct XrScreen::Impl {
 
             if (centred) {
                 place_screen();
-                locate_eyes(fs.predictedDisplayTime);
+                place_eyes(fs.predictedDisplayTime);
             }
 
             XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD},
@@ -802,7 +885,9 @@ struct XrScreen::Impl {
                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
             const XrCompositionLayerBaseHeader* layers[3] = {};
             std::uint32_t layer_count = 0;
-            const bool picture = fs.shouldRender && copy_latest() && centred;
+            const bool picture = fs.shouldRender &&
+                                 copy_latest(fs.predictedDisplayTime, fs.predictedDisplayPeriod) &&
+                                 centred;
             if (picture && shown_world) {
                 for (std::uint32_t i = 0; i < 2; ++i) {
                     const float* r = shown_eyes.raw[i];
@@ -871,17 +956,39 @@ struct XrScreen::Impl {
         clear_pad();
     }
 
+    // Game thread.
+    bool make_slot(Slot& sl) {
+        if (!sl.image.create(*ctx, mail_format, {cell_w * 2, cell_h}, kMailUsage,
+                             VK_IMAGE_ASPECT_COLOR_BIT))
+            return false;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = game_pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(ctx->device(), &cai, &sl.cmd) != VK_SUCCESS)
+            return false;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        return vkCreateFence(ctx->device(), &fci, nullptr, &sl.fence) == VK_SUCCESS;
+    }
+
     // Game thread: picks a slot to write, waits for its last use, opens its command buffer.
     int begin_publish() {
         int s = -1;
         {
             std::lock_guard<std::mutex> lock(mail_mutex);
             for (int i = 0; i < kSlots; ++i)
-                if (i != latest && i != reading) {
+                if (slots[i].fence && !slots[i].queued && i != reading) {
                     s = i;
                     break;
                 }
         }
+        for (int i = 0; s < 0 && i < kSlots; ++i)
+            if (!slots[i].fence) {
+                if (!make_slot(slots[i]))
+                    return -1;
+                s = i;
+            }
         if (s < 0)
             return -1;
         VkDevice dev = ctx->device();
@@ -895,7 +1002,7 @@ struct XrScreen::Impl {
     }
 
     void publish_pair(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
-                      const Eyes* world);
+                      const Eyes* world, XrTime when);
 
     // Gives up on slot `s` after begin_publish(), still signalling its fence.
     void abort_publish(int s) {
@@ -910,7 +1017,7 @@ struct XrScreen::Impl {
     // with `world` too, they are views of the world.
     void end_publish(int s, VkImage src, VkImage right, std::uint32_t w, std::uint32_t h,
                      const std::function<void(VkCommandBuffer)>& after_blit,
-                     const Eyes* world = nullptr) {
+                     const Eyes* world = nullptr, XrTime when = 0) {
         const std::uint32_t to_w = world ? eye_w : width, to_h = world ? eye_h : height;
         VkCommandBuffer cmd = slots[s].cmd;
         VkImage dst = slots[s].image.image();
@@ -952,8 +1059,13 @@ struct XrScreen::Impl {
         slots[s].world = world != nullptr;
         if (world)
             slots[s].eyes = *world;
-        latest = s;
-        ++seq;
+        if (when == 0)
+            for (Slot& sl : slots) sl.queued = false;
+        else
+            timed_at = steady_ns();
+        slots[s].when = when;
+        slots[s].seq = ++seq;
+        slots[s].queued = true;
     }
 
     void destroy() {
@@ -1225,20 +1337,11 @@ bool XrScreen::start(Context& ctx, std::uint32_t width, std::uint32_t height,
     vkCreateCommandPool(dev, &pci, nullptr, &x.xr_pool);
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    for (auto& sl : x.slots) {
-        if (!sl.image.create(ctx, x.mail_format, {x.cell_w * 2, x.cell_h},
-                             kMailUsage,
-                             VK_IMAGE_ASPECT_COLOR_BIT)) {
+    for (int i = 0; i < kFirstSlots; ++i)
+        if (!x.make_slot(x.slots[i])) {
             error = "cannot create the headset's frame images";
             return false;
         }
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cai.commandPool = x.game_pool;
-        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cai.commandBufferCount = 1;
-        vkAllocateCommandBuffers(dev, &cai, &sl.cmd);
-        vkCreateFence(dev, &fci, nullptr, &sl.fence);
-    }
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = x.xr_pool;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -1262,7 +1365,7 @@ void XrScreen::stop() {
 }
 
 void XrScreen::publish_image(VkImage image, VkImageLayout layout, std::uint32_t w,
-                             std::uint32_t h) {
+                             std::uint32_t h, std::int64_t when) {
     Impl& x = *m;
     if (!x.ctx || !x.session || !image)
         return;
@@ -1287,7 +1390,31 @@ void XrScreen::publish_image(VkImage image, VkImageLayout layout, std::uint32_t 
                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                           VK_ACCESS_TRANSFER_READ_BIT,
                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    });
+    }, nullptr, when);
+}
+
+bool XrScreen::beat(HeadsetBeat& out) const {
+    std::lock_guard<std::mutex> lock(m->eye_mutex);
+    if (!m->eyes_valid || m->step_count < Impl::kSteps ||
+        Impl::steady_ns() - m->beat_at > 200'000'000)
+        return false;
+    out = m->beat;
+    return true;
+}
+
+bool XrScreen::eyes_at(std::int64_t display, StereoEye out[2], Eyes& world) const {
+    Impl::Placed at;
+    {
+        std::lock_guard<std::mutex> lock(m->eye_mutex);
+        at = m->placed;
+    }
+    return at.ok && m->locate_eyes(display, at, out, world);
+}
+
+void XrScreen::picture_count(std::uint64_t& in_time, std::uint64_t& late) const {
+    std::lock_guard<std::mutex> lock(m->mail_mutex);
+    in_time = m->hits;
+    late = m->misses;
 }
 
 bool XrScreen::eye_views(StereoEye out[2]) const {
@@ -1329,14 +1456,15 @@ void XrScreen::set_layout(const VrPadLayout& layout) {
 unsigned XrScreen::buttons() const { return m->buttons.load(std::memory_order_relaxed); }
 void XrScreen::recentre() { m->recentre_asked = true; }
 
-void XrScreen::publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h) {
-    m->publish_pair(left, right, w, h, nullptr);
+void XrScreen::publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
+                              std::int64_t when) {
+    m->publish_pair(left, right, w, h, nullptr, when);
 }
 
 void XrScreen::publish_world(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
-                             const Eyes& eyes) {
+                             const Eyes& eyes, std::int64_t when) {
     if (m->eye_w)
-        m->publish_pair(left, right, w, h, &eyes);
+        m->publish_pair(left, right, w, h, &eyes, when);
 }
 
 std::uint32_t XrScreen::eye_width() const noexcept { return m->eye_w; }
@@ -1350,7 +1478,7 @@ bool XrScreen::world_eyes(Eyes& out) const {
 }
 
 void XrScreen::Impl::publish_pair(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
-                                  const Eyes* world) {
+                                  const Eyes* world, XrTime when) {
     Impl& x = *this;
     if (!x.ctx || !x.session || !left || !right)
         return;
@@ -1371,7 +1499,7 @@ void XrScreen::Impl::publish_pair(VkImage left, VkImage right, std::uint32_t w, 
                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                               VK_ACCESS_TRANSFER_READ_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    }, world);
+    }, world, when);
 }
 
 void XrScreen::publish_pixels(const std::uint32_t* rgba, std::uint32_t w, std::uint32_t h) {

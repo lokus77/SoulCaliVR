@@ -203,6 +203,22 @@ bool follow(const WorldCamera& cam, WorldAnchor& a, bool smooth) {
     return false;
 }
 
+WorldAnchor between(const WorldAnchor& a, const WorldAnchor& b, float t) {
+    WorldAnchor r = b;
+    if (!a.valid)
+        return r;
+    r.x = a.x + (b.x - a.x) * t;
+    r.y = a.y + (b.y - a.y) * t;
+    r.z = a.z + (b.z - a.z) * t;
+    const float fx = a.fx + (b.fx - a.fx) * t, fz = a.fz + (b.fz - a.fz) * t;
+    const float n = std::hypot(fx, fz);
+    if (n > 1e-3f) {
+        r.fx = fx / n;
+        r.fz = fz / n;
+    }
+    return r;
+}
+
 EyeMatrices eye_matrices(const WorldCamera& cam, const WorldAnchor& a, const EyeView& e) {
     const float* v = cam.view;
     // (screen x, y, 1, 1/w) -> camera space over w.

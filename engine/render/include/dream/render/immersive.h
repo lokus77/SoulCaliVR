@@ -59,6 +59,8 @@ struct WorldAnchor {
 // enough round (the pad's directions are the screen's) or away. True: it moves with the camera,
 // still level. Returns whether it stepped. Once per rendered frame.
 bool follow(const WorldCamera& cam, WorldAnchor& anchor, bool smooth);
+// The place `t` of the way from one to the other.
+WorldAnchor between(const WorldAnchor& from, const WorldAnchor& to, float t);
 
 // An eye, relative to where the player was centred: x right, y up, z back; metres.
 struct EyeView {

@@ -3,7 +3,8 @@
 //
 // The frame the window shows is copied into an OpenXR swapchain and
 // submitted as a quad layer, so the runtime's compositor places it in the world and re-projects it
-// at the headset's own refresh rate; the game keeps its own 60 Hz. A thread of its own runs the
+// at the headset's own refresh rate; the game keeps its own 60 Hz. With beat(), eyes_at() and
+// `when`, the caller can draw a picture of its own for each refresh (headset_clock.h). A thread of its own runs the
 // OpenXR frame loop, so the headset's pacing (72-120 Hz) never throttles the guest, and submits on
 // a second Vulkan queue where the GPU offers one (ContextHooks::second_queue).
 //
@@ -27,6 +28,7 @@
 #include <memory>
 #include <string>
 
+#include "dream/render/headset_clock.h"
 #include "dream/render/immersive.h"
 #include "dream/render/stereo.h"
 #include "dream/render/vr_pad.h"
@@ -59,13 +61,20 @@ public:
     // renderer has finished with, in `layout` (SHADER_READ_ONLY_OPTIMAL or
     // TRANSFER_SRC_OPTIMAL), and is left in that same layout.
     void publish_image(VkImage image, VkImageLayout layout, std::uint32_t width,
-                       std::uint32_t height);
+                       std::uint32_t height, std::int64_t when = 0);
+    // Pictures at the headset's own rate: beat() says when it wants them (false: not now, publish
+    // as they come), eyes_at() where the eyes will be then, and `when` in the publish calls which
+    // moment a picture is for (0: as soon as possible). picture_count(): moments that had theirs in
+    // time, and that had not.
+    bool beat(HeadsetBeat& out) const;
+    void picture_count(std::uint64_t& in_time, std::uint64_t& late) const;
     // Stereo (stereo.h): the screen becomes a window on the scene. eye_views() says where the
     // player's eyes are relative to it, left then right; the caller draws the frame for each and
     // hands both over with publish_stereo() (images in SHADER_READ_ONLY_OPTIMAL). eye_views() is
     // false until the headset has been located.
     bool eye_views(StereoEye out[2]) const;
-    void publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h);
+    void publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
+                        std::int64_t when = 0);
     // Immersive (immersive.h): the eyes themselves, and pictures that fill the view. The caller
     // draws eye_width() x eye_height() for each of `eyes.view` and hands both over with the same
     // `eyes`, from which the headset corrects for the head having moved since. Set `allow_world`
@@ -84,7 +93,8 @@ public:
     std::uint32_t eye_height() const noexcept;
     bool world_eyes(Eyes& out) const;
     void publish_world(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
-                       const Eyes& eyes);
+                       const Eyes& eyes, std::int64_t when = 0);
+    bool eyes_at(std::int64_t display, StereoEye out[2], Eyes& world) const;
     // publish_image() for a frame that only exists on the host: RGBA8888, row 0 on top.
     void publish_pixels(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height);
     // A menu over the game: premultiplied RGBA8888, on a layer of its own nearer than the screen,

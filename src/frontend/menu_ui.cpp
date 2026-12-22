@@ -572,6 +572,8 @@ void MenuUi::select(const std::string& key, const std::string& value) {
         vr_change(key, static_cast<float>(std::atoi(value.c_str())) / 100.0f);
     else if (key == "vr_camera")
         vr_change(key, value == "follow" ? 1.0f : 0.0f);
+    else if (key == "vr_rate")
+        vr_change(key, value == "headset" ? 1.0f : 0.0f);
     else
         draft_.set(key, value);
     want_focus_ = "o-" + key + "-" + id_safe(value);
@@ -1089,6 +1091,7 @@ bool MenuUi::vr_view(dream::host::VrView& v) const {
     v.stereo = draft_.get("vr") != "flat";
     v.immerse = draft_.get("vr") == "immersive";
     v.follow = draft_.get("vr_camera") != "steps";
+    v.smooth = draft_.get("vr_rate") != "game";
     v.can_immerse = port() && port()->camera && port()->open_view;
     return false;
 }
@@ -1103,12 +1106,16 @@ void MenuUi::vr_change(const std::string& key, float value) {
         value = v.distance = std::clamp(value, 0.6f, 10.0f);
     else if (key == "vr_camera")
         v.follow = value != 0.0f;
+    else if (key == "vr_rate")
+        v.smooth = value != 0.0f;
     else
         v.depth = value;
     if (live && host_.set_vr_view) {
         host_.set_vr_view(v);
     } else if (key == "vr_camera") {
         draft_.set(key, v.follow ? "follow" : "steps");
+    } else if (key == "vr_rate") {
+        draft_.set(key, v.smooth ? "headset" : "game");
     } else {
         char buf[32];
         if (key == "vr_depth")
@@ -1172,6 +1179,18 @@ std::string MenuUi::tab_vr() {
                           "with it; it may make you dizzy.<br/><br/>Right stick: nearer or "
                           "farther, higher or lower. Click it to go back."),
                        true);
+    char hz[32] = "";
+    if (v.hz > 0.0f)
+        std::snprintf(hz, sizeof hz, "%.0f Hz", static_cast<double>(v.hz));
+    s += row_radio("vr_rate", tr("Smoothness"),
+                   {{"headset", tr("Headset's rate")}, {"game", tr("60 a second")}},
+                   v.smooth ? "headset" : "game",
+                   tr("<b>Headset's rate</b>: a picture for every refresh of your headset (72, 80, 90 "
+                      "or 120 Hz), smoother when you turn your head and when the fighters move. The "
+                      "game still runs at 60. It adds a little delay to the buttons and more work for "
+                      "the graphics card.<br/><b>60 a second</b>: the least delay.") +
+                       (hz[0] ? std::string(tr("<br/><br/>Your headset now: ")) + hz : std::string()),
+                   true);
     s += row_cycle("vr_size", tr("Screen size"), metres(v.size),
                    tr("The width of the screen in the headset. Also: right stick up and down, at any "
                       "time."),

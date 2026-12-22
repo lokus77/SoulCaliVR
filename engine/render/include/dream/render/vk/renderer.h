@@ -125,7 +125,7 @@ private:
     std::unordered_map<std::uint32_t, VkPipeline> modvol_pipelines_;
     VkShaderModule mv_vs_ = VK_NULL_HANDLE, mv_fs_ = VK_NULL_HANDLE;
     bool stencil_ = false;
-    static constexpr unsigned kModvolRing = 8;
+    static constexpr unsigned kModvolRing = 20;
     HostBuffer modvol_ring_[kModvolRing];
     unsigned modvol_next_ = 0;
     std::vector<float> modvol_staging_;
@@ -143,7 +143,7 @@ private:
     TextureCache textures_;
     std::unordered_map<std::uint64_t, VkDescriptorSet> frame_sets_;
     VkDescriptorSet fallback_set_ = VK_NULL_HANDLE;
-    static constexpr unsigned kVertexRing = 8;
+    static constexpr unsigned kVertexRing = 20;
     HostBuffer vertex_ring_[kVertexRing];
     unsigned ring_next_ = 0;
     std::vector<float> staging_;  // vertex data in the shader's layout

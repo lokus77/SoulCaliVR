@@ -552,6 +552,136 @@ struct Live {
         world_ready = true;
         ++world_frames;
     }
+
+    // A picture for every refresh of the headset (dreamcomp, render/headset_clock.h): the game
+    // between its last two frames, seen from where the eyes will be at that moment. False when that
+    // cannot be done now; the frame then goes out as it is.
+    bool draw_paced(const dream::render::Frame& frame) {
+        const bool world = world_frame && want_world && xr.eye_width();
+        dream::render::HeadsetBeat beat;
+        if (!vr_on || !vr_smooth || !from_renderer || !xr.beat(beat)) {
+            headset_clock.reset();
+            paced_prev = false;
+            return false;
+        }
+        std::uint64_t good = 0, late = 0;
+        xr.picture_count(good, late);
+        if (late > paced_late)
+            headset_clock.late();
+        else
+            headset_clock.on_time();
+        paced_late = late;
+        const auto start = std::chrono::steady_clock::now();
+        bool whole = false;
+        headset_clock.frame(beat,
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                start.time_since_epoch())
+                                .count(),
+                            paced_pictures, whole);
+        bool blend = !whole && paced_prev && paced_prev_world == world;
+        // The place in the world, once per game frame.
+        const dream::render::WorldAnchor was = anchor;
+        bool stepped = false;
+        if (world) {
+            stepped = dream::render::follow(dream::render::game_camera(camera), anchor, follow_camera);
+            world_steps += stepped;
+            blend = blend && world_blender.prepare(paced_frame, paced_camera, frame, camera,
+                                                   world_plan, {});
+        } else {
+            dream::render::plan_stereo(frame, stereo_plan);
+        }
+        bool ok = true;
+        for (const auto& pic : paced_pictures) {
+            dream::render::StereoEye eyes[2];
+            dream::render::vk::XrScreen::Eyes around{};
+            if (!(ok = xr.eyes_at(pic.display, eyes, around)))
+                break;
+            const dream::render::Frame* f = &frame;
+            if (blend && pic.t < 0.999f) {
+                if (world) {
+                    world_blender.blend(pic.t, paced_mix);
+                    f = &paced_mix;
+                } else {
+                    dream::render::BlendOptions o;
+                    o.t = pic.t;
+                    dream::render::BlendStats st;
+                    if (dream::render::blend_frames(paced_frame, frame, o, paced_pairs, paced_mix, st))
+                        f = &paced_mix;
+                }
+                paced_blended += f != &frame;
+            }
+            paced_turn ^= 1u;
+            const bool both = world || stereo_on;
+            auto* to = world ? world_paced[paced_turn] : screen_paced[paced_turn];
+            const std::uint32_t w = world ? xr.eye_width() : offscreen.width();
+            const std::uint32_t h = world ? xr.eye_height() : offscreen.height();
+            for (int i = 0; ok && i < (both ? 2 : 1); ++i) {
+                ok = fit(to[i], w, h);
+                if (!ok)
+                    break;
+                dream::render::vk::FrameGeometry g = geometry;
+                dream::render::EyeMatrices m;
+                if (world) {
+                    auto at = anchor;
+                    if (blend && !stepped)
+                        at = dream::render::between(was, anchor, pic.t);
+                    m = dream::render::eye_matrices(camera, at, around.view[i]);
+                    as_world(g, m);
+                } else if (both) {
+                    g.stereo = &stereo_plan;
+                    g.eye = eyes[i];
+                }
+                ok = to[i].render(renderer, *f, g);
+            }
+            if (!ok)
+                break;
+            if (world)
+                xr.publish_world(to[0].colour_image(), to[1].colour_image(), w, h, around,
+                                 pic.display);
+            else if (both)
+                xr.publish_stereo(to[0].colour_image(), to[1].colour_image(), w, h, pic.display);
+            else
+                xr.publish_image(to[0].colour_image(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, w, h,
+                                 pic.display);
+            ++paced_drawn;
+        }
+        paced_frame = frame;
+        paced_camera = camera;
+        paced_prev_world = world;
+        paced_prev = ok;
+        paced_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                        .count();
+        ++paced_games;
+        (world ? world_frames : stereo_frames) += ok && (world || stereo_on);
+        return ok;
+    }
+    // `o` ready to draw at that size.
+    bool fit(dream::render::vk::Offscreen& o, std::uint32_t w, std::uint32_t h) {
+        if (o.width() == w && o.height() == h)
+            return true;
+        if (o.width())
+            window.context().wait_idle();
+        o.destroy();
+        o.readback = false;
+        if (o.create(window.context(), w, h))
+            return true;
+        std::fprintf(stderr, "xr: only the game's own rate in the headset: %s\n", o.error().c_str());
+        vr_smooth = false;
+        return false;
+    }
+    std::atomic<bool> vr_smooth{true};
+    bool paced = false;  // the last render went out by the headset's clock
+    dream::render::HeadsetClock headset_clock;
+    std::vector<dream::render::HeadsetClock::Picture> paced_pictures;
+    dream::render::WorldBlender world_blender;
+    dream::render::Frame paced_frame, paced_mix;
+    dream::render::WorldCamera paced_camera;
+    std::vector<dream::render::StripPair> paced_pairs;
+    bool paced_prev = false, paced_prev_world = false;
+    unsigned paced_turn = 0;
+    std::uint64_t paced_late = 0, paced_drawn = 0, paced_blended = 0, paced_games = 0;
+    double paced_ms = 0.0;
+
     dream::render::WorldCamera camera;
     bool have_camera = false, world_frame = false, world_ready = false;
     std::atomic<bool> want_world{false}, follow_camera{false};
@@ -751,9 +881,12 @@ struct Live {
             have_prev = true;
         }
         await_render = false;
-        render_world(frame);
-        if (stereo_on && !world_ready)
-            render_eyes(frame);
+        paced = draw_paced(frame);
+        if (!paced) {
+            render_world(frame);
+            if (stereo_on && !world_ready)
+                render_eyes(frame);
+        }
         dream::render::vk::FrameGeometry picture = geometry;
         dream::render::EyeMatrices usual;
         if (world_frame) {  // the monitor's: the game's own camera
@@ -942,7 +1075,9 @@ struct Live {
                 xr.hide_menu();
             else if (overlay_px && overlay_changed)
                 xr.publish_menu(overlay_px, window.extent().width, window.extent().height);
-            if (world_ready && from_renderer)
+            if (paced && from_renderer) {
+                // sent as it was drawn
+            } else if (world_ready && from_renderer)
                 xr.publish_world(world_off[0].colour_image(), world_off[1].colour_image(),
                                  world_off[0].width(), world_off[0].height(), world_drawn_for);
             else if (stereo_on && eyes_ready && from_renderer)
@@ -1399,6 +1534,7 @@ struct Live {
     dream::render::StereoPlan stereo_plan;
     dream::render::vk::Offscreen world_off[2];  // after `window`: they go before its device
     dream::render::vk::Offscreen eye_off[2];
+    dream::render::vk::Offscreen world_paced[2][2], screen_paced[2][2];  // draw_paced(), in turns
     // Geometry interpolation (dreamcomp, docs/INTERPOLATION.md): --interpolate.
     bool interpolate = false, pace_interpolation = true, have_prev = false, interp_ready = false;
     unsigned scale_ = 1;
@@ -1881,6 +2017,7 @@ void usage(const char* argv0, std::FILE* out) {
         "  --vr-depth N           strength of the 3D and of head movement, percent (100)\n"
         "  --vr-immersive         the game's world around the player, in titles that support it\n"
         "  --vr-follow            there, move with the game's camera instead of in steps\n"
+        "  --vr-game-rate         60 pictures a second in the headset, not one per refresh of its own\n"
         "  --vr-preview-yaw D     with --vr-preview: the head turned D degrees to the right\n"
         "  --vr-preview M         no headset: draw both eyes, the head M metres to the right;\n"
         "                         screenshots also write them as -L and -R\n"
@@ -2076,7 +2213,8 @@ int main(int argc, char** argv) {
     bool vr = false;                      // --vr (dreamcomp): OpenXR virtual screen
     float vr_distance = 0.0f, vr_size = 0.0f, vr_depth = 100.0f, vr_preview_x = 0.0f;
     float vr_preview_yaw = 0.0f;
-    bool vr_flat = false, vr_preview = false, vr_immersive = false, vr_follow = false;
+    bool vr_flat = false, vr_preview = false, vr_immersive = false, vr_follow = false,
+         vr_game_rate = false;
     bool interpolate_frames = false;      // --interpolate (dreamcomp): a blended frame between renders
     bool interpolate_auto = false;        // --interpolate-auto: only on displays above 60 Hz
     bool sync_display = false;            // --sync-display (dreamcomp): pace at the display's rate
@@ -2286,6 +2424,8 @@ int main(int argc, char** argv) {
             vr_immersive = true;
         else if (!std::strcmp(argv[i], "--vr-follow"))
             vr_follow = true;
+        else if (!std::strcmp(argv[i], "--vr-game-rate"))
+            vr_game_rate = true;
         else if (!std::strcmp(argv[i], "--vr-preview-yaw") && i + 1 < argc)
             vr_preview_yaw = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--vr-flat"))
@@ -2719,6 +2859,7 @@ int main(int argc, char** argv) {
         live->vr_preview_yaw = vr_preview_yaw * 3.14159265f / 180.0f;
         live->want_world = vr_immersive;
         live->follow_camera = vr_follow;
+        live->vr_smooth = !vr_game_rate;
         if (!live->start(
                 scale, validation,
                 cfg.title.empty() ? std::string("Dream Recomp") : cfg.title + " - Dream Recomp",
@@ -2787,7 +2928,10 @@ int main(int argc, char** argv) {
                     return false;
                 v = {lp->xr.screen_width, lp->xr.distance, lp->xr.depth,
                      lp->want_3d,         lp->want_world,  lp->follow_camera,
-                     lp->can_immerse};
+                     lp->can_immerse,     lp->vr_smooth};
+                dream::render::HeadsetBeat b;
+                if (lp->xr.beat(b) && b.period > 0)
+                    v.hz = static_cast<float>(1e9 / static_cast<double>(b.period));
                 return true;
             };
             hc.set_vr_view = [lp](const dream::host::VrView& v) {
@@ -2798,6 +2942,7 @@ int main(int argc, char** argv) {
                 lp->want_3d = v.stereo;
                 lp->want_world = v.immerse && lp->can_immerse;
                 lp->follow_camera = v.follow;
+                lp->vr_smooth = v.smooth;
             };
             hc.vr_recentre = [lp] { lp->xr.recentre(); };
             hc.vr_buttons = [lp] { return lp->vr_on ? lp->xr.buttons() : 0u; };
@@ -2921,6 +3066,7 @@ int main(int argc, char** argv) {
             if (ext_paused()) {
                 std::printf("paused by an extension at frame %llu\n",
                             static_cast<unsigned long long>(sys.spg.frames()));
+                auto tick = std::chrono::steady_clock::now();
                 while (ext_paused()) {
                     for (auto* e : dream::host::extensions()) e->on_paused_tick();
                     if (!live->last_stream.empty()) {
@@ -2929,7 +3075,10 @@ int main(int argc, char** argv) {
                     }
                     if (!live->present(sys.spg.frames(), sys.ctx.cycles))
                         throw StopRun{"the window was closed"};
-                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    // At the game's own rate, which the headset's pictures count on.
+                    tick = std::max(tick + std::chrono::microseconds(16683),
+                                    std::chrono::steady_clock::now());
+                    precise_sleep_until(tick);
                 }
                 std::printf("resumed\n");
                 due = {};
@@ -3493,6 +3642,18 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(live->world_frames),
                         static_cast<unsigned long long>(live->world_steps),
                         live->world_plan.panel_strips);
+        if (live->paced_games) {
+            std::uint64_t good = 0, late = 0;
+            live->xr.picture_count(good, late);
+            std::printf("headset rate: %llu pictures for %llu game frames, %llu blended; %llu shown on "
+                        "time, %llu late; %.2f ms per game frame, margin %.1f ms\n",
+                        static_cast<unsigned long long>(live->paced_drawn),
+                        static_cast<unsigned long long>(live->paced_games),
+                        static_cast<unsigned long long>(live->paced_blended),
+                        static_cast<unsigned long long>(good), static_cast<unsigned long long>(late),
+                        live->paced_ms / static_cast<double>(live->paced_games),
+                        static_cast<double>(live->headset_clock.margin()) * 1e-6);
+        }
         if (live->interpolate)
             std::printf(
                 "interpolation: %llu blended frames drawn, %llu presented, %llu camera cuts; "
