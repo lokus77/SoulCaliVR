@@ -14,7 +14,8 @@ lector de la Dreamcast funcionan alrededor como código nativo.
 
 *English: based on [soulcalibur-recomp](https://github.com/danielgomesvieira2000/soulcalibur-recomp) by Daniel Gomes Vieira. A native PC and PCVR (OpenXR) port of Soulcalibur (Dreamcast, Europe), by static
 recompilation. You need your own disc image, T1401D V1.001. The game and the launcher speak English
-too: Ajustes > General > Idioma, and `language = "English"` in `soulcalibur_eu.toml`.*
+too: Ajustes > General > Idioma, and `language = "English"` in `soulcalibur_eu.toml`. VR controls:
+[picture in English](docs/controls-vr-en.png).*
 
 **Descarga:** [Releases](../../releases).
 
