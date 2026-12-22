@@ -175,7 +175,8 @@ private:
     // The headset's controllers, the third profile: which button stands for what (vr_pad.h), in
     // the settings file as `vr_pad`. Buttons are read from the headset, not from pad events.
     bool vr_live() const;     // playing in a headset
-    bool vr_profile() const;  // worth showing: in a headset, or VR is on in the settings
+    bool vr_profile() const;  // worth showing, and then the first one: in a headset, the port has a
+                              // layout of its own, or VR is on in the settings
     void save_vr_pad();
     void finish_vr_capture(dream::render::VrButton b);
     void vr_capture_tick();

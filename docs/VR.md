@@ -80,11 +80,12 @@ control each button stands for; a port sets it with `PortInfo::vr_pad`. Default:
 triggers as printed, grips unused. A trigger or grip standing for a button is pressed from half its
 travel and let go below 30 %.
 
-The player changes it in the Controls tab, from the headset: a third profile next to the controller's and
-the keyboard's. A box waits until every button is let go, then takes the first one pressed
+The player changes it in the Controls tab, from the headset: a profile next to the controller's and
+the keyboard's, and the one Edit Profile opens when the port sets a layout. Its picture is our own
+(`tools/make_vr_icon.py`). A box waits until every button is let go, then takes the first one pressed
 (`MenuUi::vr_capture_tick()`, `XrScreen::buttons()`); the menu button cancels. A button stands for one
 control, so it leaves the box it had. Saved at once as `vr_pad`
-(`a:x b:y x:rtrigger y:none trigger_l:ltrigger ...`), empty while it is the port's own; read by
+(`a:x b:y x:rtrigger y:ltrigger trigger_l:none ...`), empty while it is the port's own; read by
 `Core::vr_pad`. In the other two profiles any button of the headset cancels a waiting box. In the
 launcher the profile can be seen, cleared and reset, not captured: OpenXR starts with the game.
 
@@ -96,8 +97,8 @@ Soulcalibur EU's default, chosen by the user, for the game's own TYPE A setup:
 | Right trigger | B | kick (K); back in menus |
 | Right grip | A | guard (G); confirms in menus |
 | Left X | R | A+B+K |
-| Left trigger | L | guard |
-| Left Y, left grip | - | - |
+| Left Y | L | guard |
+| Left trigger, left grip | - | - |
 
 The game's X also confirms in its main and options menus and character select, so right A still does.
 

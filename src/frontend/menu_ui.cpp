@@ -723,7 +723,9 @@ std::string MenuUi::controls_cards() {
     for (unsigned p = 0; p < players; ++p) {
         const bool pad = p < pads_.size();
         const bool usable = p == 0 || pad;
-        std::string icon = utf8(pad || p > 0 ? kDeviceGamepad : kDeviceKeyboard);
+        std::string icon = p == 0 && !pad && vr_profile()
+                               ? std::string("<img src=\"vr-controllers.png\"/>")
+                               : utf8(pad || p > 0 ? kDeviceGamepad : kDeviceKeyboard);
         std::string dev = pad ? pads_[p] : (p == 0 ? std::string(tr("Keyboard/controllers")) : tr("No controller"));
         std::string dev2 = p == 0 && pad ? tr("+ Keyboard/controllers") : (p == 0 ? tr("Connect a controller at any time") : "");
         s += "<div class=\"ccard-wrap\"><div class=\"ccard-label\">" +
@@ -854,7 +856,8 @@ bool MenuUi::vr_live() const {
 
 bool MenuUi::vr_profile() const {
     const std::string vr = cfg_.settings->get("vr");
-    return vr_live() || !(vr.empty() || vr == "false" || vr == "0");
+    return vr_live() || (cfg_.port && cfg_.port->vr_pad) ||
+           !(vr.empty() || vr == "false" || vr == "0");
 }
 
 void MenuUi::save_vr_pad() {
@@ -1590,7 +1593,7 @@ void MenuUi::run_act(const std::string& act, Rml::Event* ev) {
     } else if (kind == "ctl-edit") {
         const unsigned p = static_cast<unsigned>(std::atoi(arg.c_str()));
         ctl_view_ = 1;
-        ctl_device_ = p == 0 && vr_live() ? 2 : p < pads_.size() ? 1 : 0;
+        ctl_device_ = p == 0 && vr_profile() ? 2 : p < pads_.size() ? 1 : 0;
         want_focus_ = "s-" +
                       id_safe(dream::render::pad_control_key(
                           ctl_device_ == 2 ? dream::render::PadControl::A : kCtlRows[0].c)) +

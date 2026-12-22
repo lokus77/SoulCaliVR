@@ -524,6 +524,7 @@ body.ingame #panel { background-color: rgba(8, 12, 22, 228); }
 	padding-top: 10dp;
 	color: #cccccc;
 }
+.cicon img { display: block; width: 168dp; height: 126dp; margin: 12dp auto; }
 .ccard.empty .cicon { color: #2c3446; }
 .cdev { font-size: 15dp; color: #b3bdcf; padding: 0 12dp; white-space: nowrap; overflow: hidden; }
 .cdev2 { font-size: 13dp; color: #7d8aa3; padding: 0 12dp; }
