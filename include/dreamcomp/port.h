@@ -20,6 +20,7 @@ class System;
 }
 namespace dream::render {
 struct WorldCamera;
+struct VrPadLayout;
 }
 
 namespace dreamcomp {
@@ -69,6 +70,10 @@ struct PortInfo {
     // lies around its picture; off, put it back.
     bool (*camera)(dream::System& sys, dream::render::WorldCamera& out) = nullptr;
     void (*open_view)(dream::System& sys, bool on) = nullptr;
+
+    // What the headset's controller buttons stand for (engine render/vr_pad.h); null: A B X Y and
+    // the triggers as printed.
+    void (*vr_pad)(dream::render::VrPadLayout& layout) = nullptr;
 
     // Anything else the port wants each vblank (cheats, debug overlays...).
     void (*on_vblank)(dream::System& sys, Settings& settings) = nullptr;

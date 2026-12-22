@@ -25,6 +25,7 @@ class System;
 namespace dream::render {
 struct Frame;
 struct WorldCamera;
+struct VrPadLayout;
 }
 
 namespace dream::host {
@@ -58,6 +59,9 @@ public:
         return false;
     }
     virtual void open_view(System& sys, bool on) { (void)sys, (void)on; }
+    // What the headset's controller buttons stand for in this title (dreamcomp, render/vr_pad.h).
+    // Once, before the headset starts.
+    virtual void vr_pad(render::VrPadLayout& layout) { (void)layout; }
     virtual void on_stop(System& sys, const char* why) { (void)sys, (void)why; }
 
     // --- in-game overlay (window builds) -------------------------------------------------------

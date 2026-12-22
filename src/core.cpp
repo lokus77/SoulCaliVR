@@ -562,6 +562,10 @@ public:
     bool world_camera(dream::System& sys, dream::render::WorldCamera& out) override {
         return has_world_camera() && g_port->camera(sys, out);
     }
+    void vr_pad(dream::render::VrPadLayout& layout) override {
+        if (g_port && g_port->vr_pad)
+            g_port->vr_pad(layout);
+    }
     void open_view(dream::System& sys, bool on) override {
         if (has_world_camera())
             g_port->open_view(sys, on);

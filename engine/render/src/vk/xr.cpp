@@ -30,6 +30,7 @@ void XrScreen::rumble(float, unsigned) {}
 void XrScreen::publish_menu(const std::uint32_t*, std::uint32_t, std::uint32_t) {}
 void XrScreen::hide_menu() {}
 bool XrScreen::take_menu_press() { return false; }
+float XrScreen::button(PadControl) const { return 0.0f; }
 void XrScreen::recentre() {}
 std::string XrScreen::runtime_name() const { return {}; }
 bool XrScreen::exit_requested() const noexcept { return false; }
@@ -129,6 +130,10 @@ struct XrScreen::Impl {
     XrActionSet set = XR_NULL_HANDLE;
     XrAction stick_l = XR_NULL_HANDLE, stick_r = XR_NULL_HANDLE;
     XrAction trig_l = XR_NULL_HANDLE, trig_r = XR_NULL_HANDLE;
+    XrAction grip_l = XR_NULL_HANDLE, grip_r = XR_NULL_HANDLE;
+    VrPadLayout layout;
+    bool pressed[8]{};                       // VrPadMix::add(), one per button
+    std::atomic<float> raw[kPadControlCount]{};  // XrScreen::button()
     XrAction btn_a = XR_NULL_HANDLE, btn_b = XR_NULL_HANDLE, btn_x = XR_NULL_HANDLE,
              btn_y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE, click_l = XR_NULL_HANDLE,
              click_r = XR_NULL_HANDLE;
@@ -268,6 +273,8 @@ struct XrScreen::Impl {
         stick_r = make_action("stick_right", "Screen size and distance", XR_ACTION_TYPE_VECTOR2F_INPUT);
         trig_l = make_action("trigger_left", "L trigger", XR_ACTION_TYPE_FLOAT_INPUT);
         trig_r = make_action("trigger_right", "R trigger", XR_ACTION_TYPE_FLOAT_INPUT);
+        grip_l = make_action("grip_left", "L grip", XR_ACTION_TYPE_FLOAT_INPUT);
+        grip_r = make_action("grip_right", "R grip", XR_ACTION_TYPE_FLOAT_INPUT);
         btn_a = make_action("button_a", "A", XR_ACTION_TYPE_BOOLEAN_INPUT);
         btn_b = make_action("button_b", "B", XR_ACTION_TYPE_BOOLEAN_INPUT);
         btn_x = make_action("button_x", "X", XR_ACTION_TYPE_BOOLEAN_INPUT);
@@ -285,6 +292,8 @@ struct XrScreen::Impl {
             {stick_r, "/user/hand/right/input/thumbstick"},
             {trig_l, "/user/hand/left/input/trigger/value"},
             {trig_r, "/user/hand/right/input/trigger/value"},
+            {grip_l, "/user/hand/left/input/squeeze/value"},
+            {grip_r, "/user/hand/right/input/squeeze/value"},
             {btn_a, "/user/hand/right/input/a/click"},
             {btn_b, "/user/hand/right/input/b/click"},
             {btn_x, "/user/hand/left/input/x/click"},
@@ -339,6 +348,8 @@ struct XrScreen::Impl {
     void clear_pad() {
         ExternalPad& pad = external_pad(0);
         for (auto& v : pad.value) v.store(0.0f, std::memory_order_relaxed);
+        for (auto& v : raw) v.store(0.0f, std::memory_order_relaxed);
+        for (bool& p : pressed) p = false;
     }
 
     // The game's vibration -> controllers. Runs once per headset frame while focused.
@@ -399,10 +410,24 @@ struct XrScreen::Impl {
         put(PadControl::Left, s.x < -0.5f ? 1.0f : 0.0f);
         put(PadControl::Up, s.y > 0.5f ? 1.0f : 0.0f);
         put(PadControl::Down, s.y < -0.5f ? 1.0f : 0.0f);
-        put(PadControl::A, get_bool(btn_a) ? 1.0f : 0.0f);
-        put(PadControl::B, get_bool(btn_b) ? 1.0f : 0.0f);
-        put(PadControl::X, get_bool(btn_x) ? 1.0f : 0.0f);
-        put(PadControl::Y, get_bool(btn_y) ? 1.0f : 0.0f);
+        const float a = get_bool(btn_a) ? 1.0f : 0.0f, b = get_bool(btn_b) ? 1.0f : 0.0f;
+        const float tl = get_float(trig_l), tr = get_float(trig_r);
+        VrPadMix mix;
+        mix.add(layout.a, a, pressed[0]);
+        mix.add(layout.b, b, pressed[1]);
+        mix.add(layout.x, get_bool(btn_x) ? 1.0f : 0.0f, pressed[2]);
+        mix.add(layout.y, get_bool(btn_y) ? 1.0f : 0.0f, pressed[3]);
+        mix.add(layout.trigger_left, tl, pressed[4]);
+        mix.add(layout.trigger_right, tr, pressed[5]);
+        mix.add(layout.grip_left, get_float(grip_l), pressed[6]);
+        mix.add(layout.grip_right, get_float(grip_r), pressed[7]);
+        for (PadControl c : {PadControl::A, PadControl::B, PadControl::X, PadControl::Y,
+                             PadControl::LeftTrigger, PadControl::RightTrigger})
+            put(c, mix.value[static_cast<unsigned>(c)]);
+        for (const auto& [c, v] : {std::pair{PadControl::A, a}, std::pair{PadControl::B, b},
+                                   std::pair{PadControl::LeftTrigger, tl},
+                                   std::pair{PadControl::RightTrigger, tr}})
+            raw[static_cast<unsigned>(c)].store(v, std::memory_order_relaxed);
         // Left stick click: held, the menu; let go before that, Start.
         const bool click = get_bool(click_l);
         start_pulse = std::max(0.0f, start_pulse - dt);
@@ -420,8 +445,6 @@ struct XrScreen::Impl {
             start_pulse = 0.1f;
         click_was = click;
         put(PadControl::Start, (get_bool(menu) || start_pulse > 0.0f) ? 1.0f : 0.0f);
-        put(PadControl::LeftTrigger, get_float(trig_l));
-        put(PadControl::RightTrigger, get_float(trig_r));
 
         // The right hand moves the screen.
         const XrVector2f r = get_vec(stick_r);
@@ -1107,6 +1130,7 @@ bool XrScreen::start(Context& ctx, std::uint32_t width, std::uint32_t height,
     x.cell_w = width;
     x.cell_h = height;
     x.eye_w = x.eye_h = 0;
+    m->layout = layout;
     if (allow_world) {
         std::uint32_t n = 0;
         XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW},
@@ -1298,6 +1322,10 @@ void XrScreen::hide_menu() {
 }
 
 bool XrScreen::take_menu_press() { return m->menu_press.exchange(false); }
+float XrScreen::button(PadControl c) const {
+    return c < PadControl::Count ? m->raw[static_cast<unsigned>(c)].load(std::memory_order_relaxed)
+                                 : 0.0f;
+}
 void XrScreen::recentre() { m->recentre_asked = true; }
 
 void XrScreen::publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h) {

@@ -10,8 +10,8 @@
 // The controllers become pad input for player 0 (ExternalPad, merged by Window::poll()):
 //
 //   left stick         analogue stick, and the d-pad past half travel
-//   A B X Y            A B X Y
-//   triggers           the analogue triggers
+//   A B X Y, triggers,
+//   grips              what `layout` says (vr_pad.h); by default A B X Y and the triggers
 //   left menu button   Start (also: a short left stick click)
 //   left stick click   held: the menu (take_menu_press())
 //   right stick        up/down: screen size, left/right: screen distance
@@ -29,6 +29,7 @@
 
 #include "dream/render/immersive.h"
 #include "dream/render/stereo.h"
+#include "dream/render/vr_pad.h"
 
 #include <vulkan/vulkan.h>
 
@@ -74,6 +75,11 @@ public:
         float raw[2][11];    // the runtime's own pose and angles
     };
     bool allow_world = false;
+    // What the buttons stand for in the game. Set before start().
+    VrPadLayout layout;
+    // The buttons themselves, 0..1, whatever they stand for: A, B, LeftTrigger or RightTrigger.
+    // For a menu of our own. Any thread.
+    float button(PadControl c) const;
     std::uint32_t eye_width() const noexcept;
     std::uint32_t eye_height() const noexcept;
     bool world_eyes(Eyes& out) const;

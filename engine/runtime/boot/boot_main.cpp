@@ -393,7 +393,7 @@ struct Live {
     }
 
     // The headset's controllers drive the overlay (dreamcomp) as an SDL pad would: its buttons
-    // become that pad's events. Left stick held opens it, Start closes it. After it closes the
+    // become that pad's events, by what is printed on them, not by the title's layout. Left stick held opens it, Start closes it. After it closes the
     // game sees nothing until every button is let go, so closing with B is not also a kick.
     void vr_menu_input() {
         using dream::render::PadControl;
@@ -415,11 +415,11 @@ struct Live {
             return axis && v > (vr_pad_was[static_cast<unsigned>(c)] ? 0.3f : 0.55f);
         };
         const std::pair<PadControl, bool> now[] = {
-            {PadControl::A, value(PadControl::A) > 0.5f},
-            {PadControl::B, value(PadControl::B) > 0.5f},
+            {PadControl::A, xr.button(PadControl::A) > 0.5f},
+            {PadControl::B, xr.button(PadControl::B) > 0.5f},
             {PadControl::Start, value(PadControl::Start) > 0.5f},
-            {PadControl::LeftTrigger, value(PadControl::LeftTrigger) > 0.5f},
-            {PadControl::RightTrigger, value(PadControl::RightTrigger) > 0.5f},
+            {PadControl::LeftTrigger, xr.button(PadControl::LeftTrigger) > 0.5f},
+            {PadControl::RightTrigger, xr.button(PadControl::RightTrigger) > 0.5f},
             {PadControl::Left, dir(PadControl::Left, -x, wide)},
             {PadControl::Right, dir(PadControl::Right, x, wide)},
             {PadControl::Up, dir(PadControl::Up, -y, !wide)},
@@ -667,6 +667,7 @@ struct Live {
         xr.allow_world = can_immerse;
         if (vr_ready) {
             std::string xr_error;
+            for (auto* e : dream::host::extensions()) e->vr_pad(xr.layout);
             vr_on = xr.start(window.context(), w, h, xr_error);
             if (!vr_on)
                 std::printf("xr: %s; playing on the monitor only\n", xr_error.c_str());

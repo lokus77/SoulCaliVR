@@ -73,6 +73,27 @@ pause menu's text through it, and the command list showed a fifth row over its f
 **Negative result.** With the view open, the scripted fight does not play out as without it (same clock
 and frame count, other moves). Read as the effects drawing more random numbers when more of them are visible; not proven.
 
+## The controllers' buttons
+
+`XrScreen::layout` (`engine/render/include/dream/render/vr_pad.h`, tests `test_vr_pad.cpp`) says which pad
+control each button stands for; a port sets it with `PortInfo::vr_pad`. Default: A B X Y and the
+triggers as printed, grips unused. A trigger or grip standing for a button is pressed from half its
+travel and let go below 30 %. Not a player setting yet: the Controls tab does not know the
+headset's controllers, and capturing a key there does not work with them (user report, 2026-12-22).
+
+Soulcalibur EU, chosen by the user, for the game's own TYPE A setup:
+
+| Headset | Dreamcast | In a fight |
+|---|---|---|
+| Right A, right B | X, Y | horizontal and vertical attack (A, B) |
+| Right trigger | B | kick (K); back in menus |
+| Right grip | A | guard (G); confirms in menus |
+| Left X | R | A+B+K |
+| Left trigger | L | guard |
+| Left Y, left grip | - | - |
+
+The game's X also confirms in its main and options menus and character select, so right A still does.
+
 ## The menu in the headset
 
 Left stick held for 0.4 s opens the in-game menu (`XrScreen::take_menu_press()`); a shorter click is
@@ -81,7 +102,7 @@ Start, as before. A selects, B, Start or another hold closes, triggers change ta
 | Piece | Where |
 |---|---|
 | Picture | `XrScreen::publish_menu()`: a quad layer and swapchain of its own, at 0.7 of the screen's distance (1.6 m at most), about 48 degrees high whatever the screen's size |
-| Input | `Live::vr_menu_input()` turns the controllers into SDL pad events, the path a pad takes |
+| Input | `Live::vr_menu_input()` turns the controllers into SDL pad events, the path a pad takes; A, B and the triggers as printed (`XrScreen::button()`), whatever they are in the game |
 | Pause | `Core::guest_paused()`: the game waits while the menu is open in a headset; vibration stops |
 | After closing | The game sees no buttons until all are let go (closing with B is not a kick) |
 | VR tab | Depth, size, distance and recentre act at once; VR mode with Apply, 3D/flat without a restart |
