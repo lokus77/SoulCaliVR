@@ -59,6 +59,7 @@
 #include "dream/render/framebuffer.h"
 #include "dream/render/interpolate.h"
 #include "dream/render/rumble.h"
+#include "dream/render/immersive.h"
 #include "dream/render/stereo.h"
 #include "dream/render/input_menu.h"
 #include "dream/render/overlay.h"
@@ -471,6 +472,92 @@ struct Live {
         }
     }
 
+    // Immersive (dreamcomp, render/immersive.h): the game's world around the player. While it is
+    // wanted and the game shows a scene, the title opens its view (open_wide); frames made with
+    // the view open are drawn for the headset's own eyes, and the rest go to the screen as usual.
+    void sort_world(dream::render::Frame& frame) {
+        world_ready = false;
+        const bool opened = have_camera && (camera.sx != 1.0f || camera.sy != 1.0f);
+        if (opened)
+            dream::render::open_out(frame, camera, world_plan);
+        world_frame = opened;
+        if (!want_world || !have_camera) {
+            open_wide = false;
+            scene_run = 0;
+            return;
+        }
+        // Not at the first sign of a scene, or of a menu: both flicker on a transition.
+        dream::render::plan_stereo(frame, scene_plan);
+        scene_run = scene_plan.two_d ? std::min(scene_run, 0) - 1 : std::max(scene_run, 0) + 1;
+        if (scene_run >= 8)
+            open_wide = true;
+        else if (scene_run <= -4)
+            open_wide = false;
+        if (!opened)
+            anchor.valid = false;
+    }
+    // The matrices take the guest's 640x480 screen, whatever the target shows of it.
+    void as_world(dream::render::vk::FrameGeometry& g, const dream::render::EyeMatrices& m) {
+        g.left = g.top = 0.0f;
+        g.width = 640.0f;
+        g.height = 480.0f;
+        g.world = &world_plan;
+        g.world_eye = &m;
+        g.world_back = camera.back;
+    }
+    void render_world(const dream::render::Frame& frame) {
+        if (!world_frame || !want_world)
+            return;
+        dream::render::vk::XrScreen::Eyes eyes{};
+        std::uint32_t w = xr.eye_width(), h = xr.eye_height();
+        if (vr_preview) {
+            w = h = 1440;
+            const float c = std::cos(vr_preview_yaw * 0.5f), s = std::sin(vr_preview_yaw * 0.5f);
+            for (int i = 0; i < 2; ++i) {
+                auto& v = eyes.view[i];
+                v.qy = -s;
+                v.qw = c;
+                v.x = vr_preview_x + (i ? 0.032f : -0.032f);
+                v.left = v.down = -1.2f;
+                v.right = v.up = 1.2f;
+            }
+        } else if (!w || !xr.world_eyes(eyes)) {
+            return;
+        }
+        if (world_off[0].width() != w || world_off[0].height() != h)
+            for (auto& e : world_off) {
+                e.destroy();
+                e.readback = false;
+                if (!e.create(window.context(), w, h)) {
+                    std::fprintf(stderr, "xr: no immersive view: %s\n", e.error().c_str());
+                    want_world = open_wide = false;
+                    return;
+                }
+            }
+        if (dream::render::follow(dream::render::game_camera(camera), anchor, follow_camera))
+            ++world_steps;
+        for (int i = 0; i < 2; ++i) {
+            const auto m = dream::render::eye_matrices(camera, anchor, eyes.view[i]);
+            dream::render::vk::FrameGeometry g = geometry;
+            as_world(g, m);
+            if (!world_off[i].render(renderer, frame, g))
+                return;
+        }
+        world_drawn_for = eyes;
+        world_ready = true;
+        ++world_frames;
+    }
+    dream::render::WorldCamera camera;
+    bool have_camera = false, world_frame = false, world_ready = false;
+    std::atomic<bool> want_world{false}, follow_camera{false};
+    bool can_immerse = false, open_wide = false;
+    int scene_run = 0;
+    dream::render::WorldPlan world_plan;
+    dream::render::WorldAnchor anchor;
+    dream::render::StereoPlan scene_plan;
+    dream::render::vk::XrScreen::Eyes world_drawn_for{};
+    std::uint64_t world_frames = 0, world_steps = 0;
+
     // The frame as each eye sees it through the screen. Before the window's own render, so the
     // renderer's counters are left describing that one.
     void render_eyes(const dream::render::Frame& frame) {
@@ -575,6 +662,9 @@ struct Live {
         if (vr_size > 0.0f)
             xr.screen_width = std::clamp(vr_size, xr.kMinWidth, xr.kMaxWidth);
         xr.depth = vr_depth;
+        for (auto* e : dream::host::extensions()) can_immerse = can_immerse || e->has_world_camera();
+        want_world = want_world && can_immerse && (vr_ready || vr_preview);
+        xr.allow_world = can_immerse;
         if (vr_ready) {
             std::string xr_error;
             vr_on = xr.start(window.context(), w, h, xr_error);
@@ -599,6 +689,7 @@ struct Live {
         if (dream::render::add_background(decoder.frame(), pvr_.reg_block(), memory_.vram(),
                                           dream::mem::DcMemory::kVramSize))
             ++backgrounds;
+        sort_world(decoder.frame());
         for (auto* e : dream::host::extensions()) e->on_frame(decoder.frame());
         const dream::render::Frame& frame = decoder.frame();
         // PT_ALPHA_REF: the punch-through threshold the guest chose, which changes per scene.
@@ -626,7 +717,9 @@ struct Live {
         }
         if (renderer.textures().set_palette(pvr_.reg_block() + 0x1000 / 4, palette_format()))
             ++palette_changes;
-        if (interpolate) {
+        if (world_frame) {
+            interp_ready = have_prev = false;
+        } else if (interpolate) {
             interp_ready = false;
             if (have_prev) {
                 const auto t0 = std::chrono::steady_clock::now();
@@ -650,9 +743,16 @@ struct Live {
             have_prev = true;
         }
         await_render = false;
-        if (stereo_on)
+        render_world(frame);
+        if (stereo_on && !world_ready)
             render_eyes(frame);
-        if (!offscreen.render(renderer, frame, geometry)) {
+        dream::render::vk::FrameGeometry picture = geometry;
+        dream::render::EyeMatrices usual;
+        if (world_frame) {  // the monitor's: the game's own camera
+            usual = dream::render::picture_matrices(camera, picture.left, picture.width);
+            as_world(picture, usual);
+        }
+        if (!offscreen.render(renderer, frame, picture)) {
             if (!reported_error) {
                 reported_error = true;
                 std::fprintf(stderr, "render: %s\n", offscreen.error().c_str());
@@ -834,7 +934,10 @@ struct Live {
                 xr.hide_menu();
             else if (overlay_px && overlay_changed)
                 xr.publish_menu(overlay_px, window.extent().width, window.extent().height);
-            if (stereo_on && eyes_ready && from_renderer)
+            if (world_ready && from_renderer)
+                xr.publish_world(world_off[0].colour_image(), world_off[1].colour_image(),
+                                 world_off[0].width(), world_off[0].height(), world_drawn_for);
+            else if (stereo_on && eyes_ready && from_renderer)
                 xr.publish_stereo(eye_off[0].colour_image(), eye_off[1].colour_image(),
                                   eye_off[0].width(), eye_off[0].height());
             else if (direct)
@@ -1132,11 +1235,12 @@ struct Live {
         char name[64];
         std::snprintf(name, sizeof name, "screenshot-%03u.ppm", screenshots++);
         screenshot_to(name);
-        if (vr_preview && eyes_ready)
+        if (vr_preview && (eyes_ready || world_ready))
             for (int e = 0; e < 2; ++e) {
                 char eye_name[64];
                 std::snprintf(eye_name, sizeof eye_name, "screenshot-%03u-%c.ppm", screenshots - 1,
                               e ? 'R' : 'L');
+                auto& eye_off = world_ready ? this->world_off : this->eye_off;
                 const std::uint32_t* src = eye_off[e].pixels();
                 FILE* f = src ? std::fopen(eye_name, "wb") : nullptr;
                 if (!f)
@@ -1281,10 +1385,11 @@ struct Live {
     std::uint64_t rumbles = 0;  // vibrations the game asked for
     float rumble_max = 0.0f;
     bool vr_preview = false;  // --vr-preview: draw the eyes without a headset, for screenshots
-    float vr_preview_x = 0.0f;
+    float vr_preview_x = 0.0f, vr_preview_yaw = 0.0f;
     bool stereo_on = false, eyes_ready = false;
     std::uint64_t stereo_frames = 0;
     dream::render::StereoPlan stereo_plan;
+    dream::render::vk::Offscreen world_off[2];  // after `window`: they go before its device
     dream::render::vk::Offscreen eye_off[2];
     // Geometry interpolation (dreamcomp, docs/INTERPOLATION.md): --interpolate.
     bool interpolate = false, pace_interpolation = true, have_prev = false, interp_ready = false;
@@ -1766,6 +1871,9 @@ void usage(const char* argv0, std::FILE* out) {
         "  --vr-size M            width of the virtual screen in metres (3.2)\n"
         "  --vr-flat              the screen shows the plain picture instead of stereoscopic 3D\n"
         "  --vr-depth N           strength of the 3D and of head movement, percent (100)\n"
+        "  --vr-immersive         the game's world around the player, in titles that support it\n"
+        "  --vr-follow            there, move with the game's camera instead of in steps\n"
+        "  --vr-preview-yaw D     with --vr-preview: the head turned D degrees to the right\n"
         "  --vr-preview M         no headset: draw both eyes, the head M metres to the right;\n"
         "                         screenshots also write them as -L and -R\n"
         "  --interpolate          draw a blended frame between two game frames (needs a display\n"
@@ -1959,7 +2067,8 @@ int main(int argc, char** argv) {
     bool fullscreen = false;              // --fullscreen (dreamcomp); Alt+Enter toggles
     bool vr = false;                      // --vr (dreamcomp): OpenXR virtual screen
     float vr_distance = 0.0f, vr_size = 0.0f, vr_depth = 100.0f, vr_preview_x = 0.0f;
-    bool vr_flat = false, vr_preview = false;
+    float vr_preview_yaw = 0.0f;
+    bool vr_flat = false, vr_preview = false, vr_immersive = false, vr_follow = false;
     bool interpolate_frames = false;      // --interpolate (dreamcomp): a blended frame between renders
     bool interpolate_auto = false;        // --interpolate-auto: only on displays above 60 Hz
     bool sync_display = false;            // --sync-display (dreamcomp): pace at the display's rate
@@ -2165,6 +2274,12 @@ int main(int argc, char** argv) {
             vr_distance = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--vr-size") && i + 1 < argc)
             vr_size = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--vr-immersive"))
+            vr_immersive = true;
+        else if (!std::strcmp(argv[i], "--vr-follow"))
+            vr_follow = true;
+        else if (!std::strcmp(argv[i], "--vr-preview-yaw") && i + 1 < argc)
+            vr_preview_yaw = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--vr-flat"))
             vr_flat = true;
         else if (!std::strcmp(argv[i], "--vr-depth") && i + 1 < argc)
@@ -2593,6 +2708,9 @@ int main(int argc, char** argv) {
         live->vr_3d = !vr_flat;
         live->vr_preview = vr_preview;
         live->vr_preview_x = vr_preview_x;
+        live->vr_preview_yaw = vr_preview_yaw * 3.14159265f / 180.0f;
+        live->want_world = vr_immersive;
+        live->follow_camera = vr_follow;
         if (!live->start(
                 scale, validation,
                 cfg.title.empty() ? std::string("Dream Recomp") : cfg.title + " - Dream Recomp",
@@ -2658,7 +2776,9 @@ int main(int argc, char** argv) {
             hc.vr_view = [lp](dream::host::VrView& v) {
                 if (!lp->vr_on && !lp->vr_preview)
                     return false;
-                v = {lp->xr.screen_width, lp->xr.distance, lp->xr.depth, lp->want_3d};
+                v = {lp->xr.screen_width, lp->xr.distance, lp->xr.depth,
+                     lp->want_3d,         lp->want_world,  lp->follow_camera,
+                     lp->can_immerse};
                 return true;
             };
             hc.set_vr_view = [lp](const dream::host::VrView& v) {
@@ -2667,6 +2787,8 @@ int main(int argc, char** argv) {
                 x.distance = std::clamp(v.distance, x.kMinDistance, x.kMaxDistance);
                 x.depth = std::clamp(v.depth, 0.0f, 3.0f);
                 lp->want_3d = v.stereo;
+                lp->want_world = v.immerse && lp->can_immerse;
+                lp->follow_camera = v.follow;
             };
             hc.vr_recentre = [lp] { lp->xr.recentre(); };
             hc.set_fullscreen = [lp](bool on) { lp->window.set_fullscreen(on); };
@@ -2707,9 +2829,13 @@ int main(int argc, char** argv) {
             std::printf("Escape or a pad's select button opens the menu (an overlay may take F1: "
                         "dreamcomp's HUD editor)\n");
         auto previous_render = std::move(pvr.on_render);
-        pvr.on_render = [&live, previous_render](const std::vector<std::uint32_t>& stream) {
+        pvr.on_render = [&live, &sys, previous_render](const std::vector<std::uint32_t>& stream) {
             if (previous_render)
                 previous_render(stream);
+            live->have_camera = false;
+            if (live->can_immerse)
+                for (auto* e : dream::host::extensions())
+                    live->have_camera = live->have_camera || e->world_camera(sys, live->camera);
             const auto t0 = std::chrono::steady_clock::now();
             live->render(stream);
             g_render_ns += static_cast<std::uint64_t>(
@@ -2731,6 +2857,8 @@ int main(int argc, char** argv) {
                                  due = std::chrono::steady_clock::time_point{}]() mutable {
             if (previous_vblank)
                 previous_vblank();
+            if (live->can_immerse)
+                for (auto* e : dream::host::extensions()) e->open_view(sys, live->open_wide);
             const auto vblank_at = std::chrono::steady_clock::now();
             auto& sync = live->sync;
             if (live->pacing.input_read.time_since_epoch().count() != 0 &&
@@ -3349,6 +3477,11 @@ int main(int argc, char** argv) {
                         static_cast<double>(live->stereo_plan.w0),
                         static_cast<double>(live->stereo_plan.hud_zz), live->stereo_plan.flat_strips,
                         live->stereo_plan.two_d ? ", a 2D screen" : "");
+        if (live->world_frames)
+            std::printf("immersive: %llu frames, %llu steps; last: %u strips on the panel\n",
+                        static_cast<unsigned long long>(live->world_frames),
+                        static_cast<unsigned long long>(live->world_steps),
+                        live->world_plan.panel_strips);
         if (live->interpolate)
             std::printf(
                 "interpolation: %llu blended frames drawn, %llu presented, %llu camera cuts; "

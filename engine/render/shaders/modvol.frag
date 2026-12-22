@@ -15,6 +15,6 @@ layout(location = 0) out vec4 o_colour;
 
 void main() {
     o_colour = vec4(0.0, 0.0, 0.0, push.alpha);
-    const float w = 100000.0 * v_inv_w;
+    const float w = 100000.0 * v_inv_w * ((push.mode & 1024) != 0 ? gl_FragCoord.w : 1.0);
     gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
 }

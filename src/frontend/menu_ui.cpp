@@ -564,6 +564,8 @@ void MenuUi::select(const std::string& key, const std::string& value) {
         toggle(key, value == "true" ? 1 : -1);
     else if (key == "vr_depth")
         vr_change(key, static_cast<float>(std::atoi(value.c_str())) / 100.0f);
+    else if (key == "vr_camera")
+        vr_change(key, value == "follow" ? 1.0f : 0.0f);
     else
         draft_.set(key, value);
     want_focus_ = "o-" + key + "-" + id_safe(value);
@@ -987,6 +989,9 @@ bool MenuUi::vr_view(dream::host::VrView& v) const {
     v.distance = num("vr_distance", 2.5f);
     v.depth = static_cast<float>(draft_.get_int("vr_depth", 100)) / 100.0f;
     v.stereo = draft_.get("vr") != "flat";
+    v.immerse = draft_.get("vr") == "immersive";
+    v.follow = draft_.get("vr_camera") == "follow";
+    v.can_immerse = port() && port()->camera && port()->open_view;
     return false;
 }
 
@@ -998,10 +1003,14 @@ void MenuUi::vr_change(const std::string& key, float value) {
         value = v.size = std::clamp(value, 0.5f, 12.0f);
     else if (key == "vr_distance")
         value = v.distance = std::clamp(value, 0.6f, 10.0f);
+    else if (key == "vr_camera")
+        v.follow = value != 0.0f;
     else
         v.depth = value;
     if (live && host_.set_vr_view) {
         host_.set_vr_view(v);
+    } else if (key == "vr_camera") {
+        draft_.set(key, v.follow ? "follow" : "steps");
     } else {
         char buf[32];
         if (key == "vr_depth")
@@ -1027,16 +1036,23 @@ std::string MenuUi::tab_vr() {
     std::string s;
     // Started with --vr, without the setting: show what is running.
     const std::string saved = draft_.get("vr");
-    const std::string mode = saved.empty() && live       ? (v.stereo ? "true" : "flat")
+    const std::string mode = saved.empty() && live       ? (v.immerse ? "immersive" : v.stereo ? "true" : "flat")
+                             : saved == "immersive"      ? "immersive"
                              : saved == "flat"           ? "flat"
                              : draft_.get_bool("vr", false) ? "true"
                                                          : "false";
+    std::vector<Choice> choices = {
+        {"false", tr("Off")}, {"true", tr("3D")}, {"flat", tr("Flat screen")}};
+    if (v.can_immerse || mode == "immersive")
+        choices.insert(choices.begin() + 1, {"immersive", tr("Immersive")});
     const std::string modes =
+        (v.can_immerse ? tr("<b>Immersive</b>: you stand at the ring, everything life size. "
+                            "Menus stay on the screen.<br/>")
+                       : std::string()) +
         tr("<b>3D</b>: the screen is a window with the fight in real depth; move your head to look "
            "around it.<br/><b>Flat screen</b>: the plain picture.");
     // In a headset the reader knows what it is; what they need is the controls.
-    s += row_radio("vr", tr("VR mode"), {{"false", tr("Off")}, {"true", tr("3D")}, {"flat", tr("Flat screen")}},
-                   mode,
+    s += row_radio("vr", tr("VR mode"), choices, mode,
                    live ? modes + tr("<br/><b>Off</b>: from the next start.<br/><br/>Hold the left "
                                      "stick down for this menu. The game waits while it is open.")
                         : tr("Also shows the game on a large virtual screen in a PC VR headset "
@@ -1048,6 +1064,15 @@ std::string MenuUi::tab_vr() {
                        std::to_string(static_cast<int>(v.depth * 100.0f + 0.5f)),
                        tr("How deep the 3D looks and how much the view shifts when you move your "
                           "head. Lower it if it tires your eyes."),
+                       true);
+    if (mode == "immersive")
+        s += row_radio("vr_camera", tr("Your place"),
+                       {{"steps", tr("Fixed")}, {"follow", tr("Follow the camera")}},
+                       v.follow ? "follow" : "steps",
+                       tr("<b>Fixed</b>: the ring stays still around you, and you change place at "
+                          "once when the fight moves away.<br/><b>Follow the camera</b>: you glide "
+                          "with it; it may make you dizzy.<br/><br/>Right stick: nearer or "
+                          "farther, higher or lower. Click it to go back."),
                        true);
     s += row_cycle("vr_size", tr("Screen size"), metres(v.size),
                    tr("The width of the screen in the headset. Also: right stick up and down, at any "

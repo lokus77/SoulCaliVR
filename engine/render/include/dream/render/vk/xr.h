@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 
+#include "dream/render/immersive.h"
 #include "dream/render/stereo.h"
 
 #include <vulkan/vulkan.h>
@@ -64,6 +65,20 @@ public:
     // false until the headset has been located.
     bool eye_views(StereoEye out[2]) const;
     void publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h);
+    // Immersive (immersive.h): the eyes themselves, and pictures that fill the view. The caller
+    // draws eye_width() x eye_height() for each of `eyes.view` and hands both over with the same
+    // `eyes`, from which the headset corrects for the head having moved since. Set `allow_world`
+    // before start() or eye_width() is 0.
+    struct Eyes {
+        EyeView view[2];     // relative to where the player was centred
+        float raw[2][11];    // the runtime's own pose and angles
+    };
+    bool allow_world = false;
+    std::uint32_t eye_width() const noexcept;
+    std::uint32_t eye_height() const noexcept;
+    bool world_eyes(Eyes& out) const;
+    void publish_world(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h,
+                       const Eyes& eyes);
     // publish_image() for a frame that only exists on the host: RGBA8888, row 0 on top.
     void publish_pixels(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height);
     // A menu over the game: premultiplied RGBA8888, on a layer of its own nearer than the screen,
@@ -92,6 +107,10 @@ public:
     std::atomic<float> screen_width{3.2f};
     // Strength of the depth effect and of head movement: 1 is true to life, 0 flat.
     std::atomic<float> depth{1.0f};
+    // Immersive: how far the player has moved back from where the game's camera stands, and up.
+    // The right stick changes them while a world is shown; recentring clears them.
+    static constexpr float kMaxBack = 2.5f, kMaxUp = 1.5f;
+    std::atomic<float> back{0.0f}, up{0.0f};
 
 private:
     struct Impl;

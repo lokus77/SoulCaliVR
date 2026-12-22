@@ -287,7 +287,7 @@ public:
             const std::string key = kv.substr(0, eq);
             if (eq != std::string::npos &&
                 (key == "texture_pack" || key == "dump_textures" || key == "aspect" ||
-                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
+                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "vr_camera" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
                  key == "fps" || key == "frame_timing" || key == "latency"))
                 g_settings.set(key, kv.substr(eq + 1));
         }
@@ -317,10 +317,16 @@ public:
         if (g_settings.get_bool("fullscreen", false) && !has_flag(args, "--fullscreen"))
             args.push_back("--fullscreen");
         // PCVR (engine vk/xr.h): the picture also on a virtual screen in an OpenXR headset.
-        // vr: false, true (stereoscopic 3D) or flat; vr_depth: percent; vr_size, vr_distance: metres.
+        // vr: false, true (stereoscopic 3D), flat or immersive; vr_depth: percent; vr_size,
+        // vr_distance: metres; vr_camera (immersive): steps or follow.
         const bool vr_flat = g_settings.get("vr") == "flat";
-        if ((vr_flat || g_settings.get_bool("vr", false)) && !has_flag(args, "--vr"))
+        const bool vr_immersive = g_settings.get("vr") == "immersive";
+        if (vr_on_setting() && !has_flag(args, "--vr") && !has_flag(args, "--vr-preview"))
             args.push_back("--vr");
+        if (vr_immersive && !has_flag(args, "--vr-immersive"))
+            args.push_back("--vr-immersive");
+        if (g_settings.get("vr_camera") == "follow" && !has_flag(args, "--vr-follow"))
+            args.push_back("--vr-follow");
         if (vr_flat && !has_flag(args, "--vr-flat"))
             args.push_back("--vr-flat");
         for (const auto& [key, flag] : {std::pair{"vr_depth", "--vr-depth"},
@@ -550,6 +556,15 @@ public:
             g_port->widescreen(sys, widescreen() ? target_aspect() : 4.0f / 3.0f);
         if (g_port && g_port->on_vblank)
             g_port->on_vblank(sys, g_settings);
+    }
+
+    bool has_world_camera() override { return g_port && g_port->camera && g_port->open_view; }
+    bool world_camera(dream::System& sys, dream::render::WorldCamera& out) override {
+        return has_world_camera() && g_port->camera(sys, out);
+    }
+    void open_view(dream::System& sys, bool on) override {
+        if (has_world_camera())
+            g_port->open_view(sys, on);
     }
 
     // Widescreen HUD correction (PortInfo::hud, docs/HUD.md, src/hud.cpp) with the port's and the
@@ -801,8 +816,9 @@ public:
                           100.0f);
         dream::host::VrView view;
         if (const std::string vr = g_settings.get("vr");
-            hc.vr_view && hc.vr_view(view) && (vr == "flat" || g_settings.get_bool("vr", false))) {
+            hc.vr_view && hc.vr_view(view) && vr_on_setting()) {
             view.stereo = vr != "flat";
+            view.immerse = vr == "immersive";
             hc.set_vr_view(view);
         }
         if (hc.set_volume)
@@ -826,6 +842,10 @@ public:
     // The headset's screen as the player left it (menu or right stick) goes to the settings file
     // once it has been still for a second. Written to the file alone, so choices made on this
     // run's command line (--set) stay out of it.
+    static bool vr_on_setting() {
+        const std::string vr = g_settings.get("vr");
+        return vr == "flat" || vr == "immersive" || g_settings.get_bool("vr", false);
+    }
     void keep_vr_view(bool now) {
         const auto& hc = dream::host::host_controls();
         dream::host::VrView v;
@@ -839,6 +859,7 @@ public:
         const bool still = v == vr_last_;
         vr_last_ = v;
         v.stereo = vr_kept_.stereo;  // VR mode is saved by Apply
+        v.immerse = vr_kept_.immerse;
         if ((!still && !now) || v == vr_kept_)
             return;
         Settings file;
@@ -854,6 +875,10 @@ public:
         put("vr_size", "%.2f", v.size, v.size != vr_kept_.size);
         put("vr_distance", "%.2f", v.distance, v.distance != vr_kept_.distance);
         put("vr_depth", "%.0f", v.depth * 100.0, v.depth != vr_kept_.depth);
+        if (v.follow != vr_kept_.follow) {
+            file.set("vr_camera", v.follow ? "follow" : "steps");
+            g_settings.set("vr_camera", v.follow ? "follow" : "steps");
+        }
         vr_kept_ = v;
         if (!file.save())
             std::fprintf(stderr, "dreamcomp: could not write %s\n", file.file().string().c_str());

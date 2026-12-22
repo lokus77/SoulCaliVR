@@ -10,6 +10,7 @@
 
 #include "dream/render/display_list.h"
 #include "dream/render/fog.h"
+#include "dream/render/immersive.h"
 #include "dream/render/stereo.h"
 #include "dream/render/vk/context.h"
 #include "dream/render/vk/resources.h"
@@ -42,6 +43,11 @@ struct FrameGeometry {
     // plan must be the one made for the frame being drawn. Null: the game's own picture.
     const StereoPlan* stereo = nullptr;
     StereoEye eye;
+    // Immersive (dreamcomp, immersive.h): the world as an eye in it sees it. Both or neither; the
+    // plan must be the frame's own. Takes the place of `stereo`.
+    const WorldPlan* world = nullptr;
+    const EyeMatrices* world_eye = nullptr;
+    float world_back = 0.0f;  // WorldCamera::back: fog is measured from the game's own camera
 };
 
 class Renderer {

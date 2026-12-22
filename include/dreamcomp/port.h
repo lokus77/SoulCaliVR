@@ -18,6 +18,9 @@
 namespace dream {
 class System;
 }
+namespace dream::render {
+struct WorldCamera;
+}
 
 namespace dreamcomp {
 
@@ -59,6 +62,13 @@ struct PortInfo {
         float backdrop_cover = 0.6f;
     };
     HudRule hud;
+
+    // The immersive VR view (docs/VR.md), both or neither. `camera` fills in the camera the game's
+    // current display list was made with (engine render/immersive.h); false when there is none.
+    // `open_view`, every vblank: while on, scale the projection down so the game also sends what
+    // lies around its picture; off, put it back.
+    bool (*camera)(dream::System& sys, dream::render::WorldCamera& out) = nullptr;
+    void (*open_view)(dream::System& sys, bool on) = nullptr;
 
     // Anything else the port wants each vblank (cheats, debug overlays...).
     void (*on_vblank)(dream::System& sys, Settings& settings) = nullptr;

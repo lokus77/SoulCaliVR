@@ -88,6 +88,7 @@ void main() {
 
     o_colour = clamp(colour, 0.0, 1.0);
 
-    const float w = 100000.0 * inv_w;
+    // Immersive: the depth from the eye, not from the camera the list was made with.
+    const float w = 100000.0 * inv_w * ((push.mode & 1024) != 0 ? gl_FragCoord.w : 1.0);
     gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
 }

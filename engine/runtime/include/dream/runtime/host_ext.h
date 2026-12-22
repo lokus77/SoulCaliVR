@@ -24,6 +24,7 @@ class System;
 }
 namespace dream::render {
 struct Frame;
+struct WorldCamera;
 }
 
 namespace dream::host {
@@ -47,6 +48,16 @@ public:
     // Each decoded display list, before it is drawn (window builds only). Vertices are in the
     // guest's 640x480 screen space and may be edited: widescreen HUD correction, debug overlays.
     virtual void on_frame(render::Frame& frame) { (void)frame; }
+    // The immersive VR view (dreamcomp, render/immersive.h). world_camera(): the camera the display
+    // list now being rendered was made with; false when there is none, or the title is not
+    // supported. open_view(): every vblank, true while the game should send what lies around its
+    // picture too, by scaling its projection down; the camera then reports the scale.
+    virtual bool has_world_camera() { return false; }
+    virtual bool world_camera(System& sys, render::WorldCamera& out) {
+        (void)sys, (void)out;
+        return false;
+    }
+    virtual void open_view(System& sys, bool on) { (void)sys, (void)on; }
     virtual void on_stop(System& sys, const char* why) { (void)sys, (void)why; }
 
     // --- in-game overlay (window builds) -------------------------------------------------------
@@ -90,8 +101,12 @@ public:
 struct VrView {
     float size = 0.0f, distance = 0.0f, depth = 1.0f;
     bool stereo = false;
+    // The game's world around the player instead of a screen; needs a title that gives its camera
+    // (can_immerse, set by the launcher). follow: move with the game's camera, not in steps.
+    bool immerse = false, follow = false, can_immerse = false;
     bool operator==(const VrView& o) const noexcept {
-        return size == o.size && distance == o.distance && depth == o.depth && stereo == o.stereo;
+        return size == o.size && distance == o.distance && depth == o.depth && stereo == o.stereo &&
+               immerse == o.immerse && follow == o.follow && can_immerse == o.can_immerse;
     }
     bool operator!=(const VrView& o) const noexcept { return !(*this == o); }
 };

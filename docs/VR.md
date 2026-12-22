@@ -1,7 +1,8 @@
 # PCVR (OpenXR)
 
-Setting `vr` (menu: VR, VR mode): `false`, `true` (3D, default when on) or `flat`; `vr_depth`
-in percent; `vr_size` and `vr_distance` in metres (menu: VR tab). Flags: `--vr`, `--vr-flat`, `--vr-depth N`, `--vr-distance M`,
+Setting `vr` (menu: VR, VR mode): `false`, `true` (3D, default when on), `flat` or
+`immersive` (titles that support it: Soulcalibur EU); `vr_camera` `steps` or `follow`; `vr_depth`
+in percent; `vr_size` and `vr_distance` in metres (menu: VR tab). Flags: `--vr`, `--vr-flat`, `--vr-immersive`, `--vr-follow`, `--vr-depth N`, `--vr-distance M`,
 `--vr-size M`. The monitor window stays as it is. Controls: `vk/xr.h`.
 
 ## How the 3D works
@@ -28,6 +29,42 @@ Rules measured on Soulcalibur (EU, fight frame 3000): characters at 1/w 0.24-0.3
   characters agrees with the stereo. Fades, backdrops and overlay layers stay on the glass.
 - Under 200 3D vertices, or a mesh over 20x farther than the 2D layers (character select): the
   whole frame is 2D, on the glass.
+
+## Immersive mode
+
+The player stands in the stage, at life size (the game's unit is the metre), instead of looking at a
+screen. Menus, character select, the VS screen and movies stay on the screen.
+
+| Step | Where |
+|---|---|
+| The port says when it knows the game's camera, and opens the view | `PortInfo::camera`, `open_view`; `Extension::world_camera`, `open_view` |
+| Strips sorted (scene, HUD panel, fades, background), the scaling undone | `open_out()`, `engine/render/src/immersive.cpp`, tests `test_immersive.cpp` |
+| Where the player stands | `follow()` |
+| Vertices to an eye: one 3x4 matrix on (x, y, 1, 1/w) | `eye_matrices()`; `place()` in the shaders, mode bits 10 and 11 |
+| The monitor's usual picture from the same list | `picture_matrices()` |
+| Eyes at the headset's own size, field of view and pose | `Live::render_world`, `XrScreen::publish_world()`: a projection layer |
+
+**Opening the view.** The game sends only what its narrow picture needs, and drops whole floor tiles
+that reach behind the point it draws from. While a scene shows, the EU port scales the projection to
+0.1 and draws from 10 m behind the game's camera (hook `set_view`, `0x8C03F3A0`, called once a frame
+with the camera). Everything within 79 degrees of the view's axis then arrives. Found with hardware
+breakpoints in a fight: only drawing code reads those matrices. Same number of renders and the same time per frame as
+without it (2446 renders in 2850 frames).
+
+| Fact (EU, measured 2026-12-22) | Value |
+|---|---|
+| Screen structure `0x8C2D6120` | centre +8/+12, focal length +16 (614.71 px), scale x/y +24/+28 |
+| `set_view(r4)` | camera to world, 4x4 row vectors: x right, y down, z forward, position in the fourth row |
+| View matrix, `0x8C2D6274` | world to camera, with the scale in its x and y columns; read when the render starts. The structure's scale is already the next frame's then |
+| Columns of fire | their width is in unscaled pixels, their height is not (`open_sprite()`) |
+
+**The player's place.** The world must not drift past someone standing still. The player keeps a level spot
+until the game's camera has turned 30 degrees or gone 1.6 m, then changes place at once, no more than
+every 45 frames; a cut in the picture acts immediately. `follow` glides with the camera. Eye height 1.3
+to 1.8 m. Right stick: up and down for height, sideways for nearer or farther; its click puts it back.
+
+**Negative result.** With the view open, the scripted fight does not play out as without it (same clock
+and frame count, other moves). Read as the effects drawing more random numbers when more of them are visible; not proven.
 
 ## The menu in the headset
 
@@ -76,8 +113,19 @@ The headset menu was checked with a pretend OpenXR runtime (`XR_RUNTIME_JSON`; n
 that plays scripted controllers and dumps the layers, with Vulkan validation, in RGBA and BGRA: open,
 tabs, depth, size, recentre, 3D to flat, close with B held, short click as Start.
 
+With the mode off, 15 of 15 pictures (monitor and both eyes) are byte-identical to 0.2.0.
+
+Immersive mode, same day, with the pretend runtime (projection layer, uneven fields of view, head
+turned and moved) and `--vr-preview` with `--vr-preview-yaw D`: two stages, HUD, shadows, swing trails,
+height and distance, recentre, the menu over the scene, 3D to immersive and back while playing.
+Sizes of the translucent strips compared texture by texture with the ordinary view. No new
+validation messages.
+
 ## Not verified / limits
 
+- Immersive mode has **not** been tried on a headset: comfort of the steps, scale and frame time there
+  are unknown. Only two stages were looked at. Turned far to the side, what lies more than 79 degrees
+  from the game's view is missing (black); so is what is behind the player beyond 10 m.
 - The virtual screen, the 3D mode, vibration and the menu work on a headset (user report, 2026-12-22). Not measured:
   latency, long-session comfort, each controller binding, runtimes other than the user's.
 - The eyes are drawn at the game's 60 Hz; the compositor re-projects the screen, not the parallax.

@@ -101,10 +101,14 @@ struct PushConstants {
     float fog_ram[4];   // FOG_COL_RAM (table fog), RGBA
     float clip[4];      // user clip mode 3: discard inside this rectangle (target pixels)
     float eye[4];       // stereo (stereo.h): eye x, y, distance ratio (0: off), w0
-    float plane;        // stereo: the depth a 2D strip is drawn at, or -1
+    union {
+        float plane;    // stereo: the depth a 2D strip is drawn at, or -1
+        float rows[8];  // immersive: `eye` and these are the three rows of an EyeMatrices matrix
+    };
 };
 static_assert(offsetof(PushConstants, fog_vert) == 32, "push constants must match the shaders");
-static_assert(offsetof(PushConstants, eye) == 80 && offsetof(PushConstants, plane) == 96,
+static_assert(offsetof(PushConstants, eye) == 80 && offsetof(PushConstants, plane) == 96 &&
+                  sizeof(PushConstants) == 128,
               "push constants must match the shaders");
 
 void set_eye(PushConstants& push, const FrameGeometry& g) {
@@ -115,6 +119,15 @@ void set_eye(PushConstants& push, const FrameGeometry& g) {
     push.eye[1] = g.eye.y;
     push.eye[2] = g.eye.r;
     push.eye[3] = g.stereo->w0;
+}
+
+// Immersive: the matrix for where a strip belongs, and its mode bits (geometry.vert).
+constexpr std::int32_t kWorldMode = 1024, kInFront = 2048;
+std::int32_t set_place(PushConstants& push, const EyeMatrices& m, Place place) {
+    const float* rows = place == Place::World ? m.world : place == Place::Panel ? m.panel : m.cover;
+    std::memcpy(push.eye, rows, sizeof push.eye);
+    std::memcpy(push.rows, rows + 4, sizeof push.rows);
+    return kWorldMode | (place == Place::Panel || place == Place::Cover ? kInFront : 0);
 }
 
 // What identifies a texture within one frame: the control word, plus the TSP bits that carry the
@@ -402,6 +415,13 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
         return;
 
     // Pack the vertices into the shader's layout.
+    // Immersive: the list was made from further back. What is behind the game's camera counts by its
+    // distance as well.
+    const auto fog_depth = [&](float inv_w) {
+        if (!geometry.world || !(inv_w > 0.0f) || inv_w > 10000.0f)
+            return inv_w;
+        return 1.0f / std::max(std::fabs(1.0f / inv_w - geometry.world_back), 0.1f);
+    };
     // Table fog (FogCtrl 0 and 3) is evaluated per vertex from the hardware's table, only when
     // some polygon uses it; the hardware does it per pixel, which this approximates.
     bool table_fog = false;
@@ -421,7 +441,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
         out[4] = v.v;
         unpack_colour(v.base, out + 5);
         unpack_colour(v.offset, out + 9);
-        out[13] = table_fog ? fog_table_value(geometry.fog, v.z) : 0.0f;
+        out[13] = table_fog ? fog_table_value(geometry.fog, fog_depth(v.z)) : 0.0f;
         out += kFloatsPerVertex;
     }
     const VkDeviceSize bytes = staging_.size() * sizeof(float);
@@ -471,6 +491,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
         bool blended;
         bool alpha_test;
         float plane;  // stereo: see StereoPlan::planes
+        Place place;  // immersive
     };
     std::vector<Item> items;
     const auto add_list = [&](ListType list, bool blended, bool alpha_test) {
@@ -486,7 +507,23 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
             float nearest = 1e30f;
             for (std::uint32_t i = 0; i < p.count; ++i)
                 nearest = std::min(nearest, frame.vertices[p.first + i].z);
-            items.push_back({&p, nearest, blended, alpha_test, plane});
+            const Place place = geometry.world && pi < geometry.world->places[li].size()
+                                    ? geometry.world->places[li][pi]
+                                    : Place::World;
+            if (geometry.world && place == Place::World) {
+                // By the distance from the eye: all of the scene is behind the panel.
+                const float* row = geometry.world_eye->world + 8;
+                float farthest = 0.0f;
+                for (std::uint32_t i = 0; i < p.count; ++i) {
+                    const Vertex& v = frame.vertices[p.first + i];
+                    const float iw = std::min(v.z, 10000.0f);
+                    farthest = std::max(farthest, (row[0] * (v.x / 320.0f - 1.0f) +
+                                                   row[1] * (v.y / 240.0f - 1.0f) + row[2] +
+                                                   row[3] * iw) / iw);
+                }
+                nearest = -farthest;
+            }
+            items.push_back({&p, nearest, blended, alpha_test, plane, place});
         }
     };
     add_list(ListType::Opaque, false, false);
@@ -527,7 +564,8 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
                     static_cast<std::uint32_t>(std::max(0.0f, y1 - y0))};
         return r;
     };
-    const bool clip_off = std::getenv("DREAM_NO_TILE_CLIP") != nullptr;
+    // Immersive: a rectangle of the game's screen means nothing to an eye that is elsewhere.
+    const bool clip_off = std::getenv("DREAM_NO_TILE_CLIP") != nullptr || geometry.world;
     VkPipeline bound = VK_NULL_HANDLE;
     modifier_triangles = 0;
     bool volumes_drawn = false;
@@ -621,7 +659,10 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
         if (item.blended)
             ++blended_polygons;
         push.alpha_ref = geometry.alpha_ref;
-        push.plane = item.plane;
+        if (geometry.world)
+            push.mode |= set_place(push, *geometry.world_eye, item.place);
+        else
+            push.plane = item.plane;
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof push, &push);
         vkCmdDraw(cmd, p.count, 1, p.first, 0);
@@ -802,6 +843,8 @@ void Renderer::draw_modifier_volumes(VkCommandBuffer cmd, const Frame& frame,
     push.offset[0] = -1.0f - 2.0f * geometry.left / geometry.width;
     push.offset[1] = -1.0f - 2.0f * geometry.top / geometry.height;
     set_eye(push, geometry);
+    if (geometry.world)
+        push.mode = set_place(push, *geometry.world_eye, Place::World);
     push.alpha_ref = 1.0f - geometry.shadow_scale;
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        sizeof push, &push);
@@ -838,7 +881,12 @@ void Renderer::draw_modifier_volumes(VkCommandBuffer cmd, const Frame& frame,
         first = end;
     }
     if (bind(modvol_pipeline(ModVol::Final, 0))) {
-        push.plane = 1.0f;  // the quad covers the screen, whichever eye sees it
+        // The quad covers the view, whichever eye sees it.
+        if (geometry.world) {
+            push.mode = 0;
+            push.eye[2] = 0.0f;
+        }
+        push.plane = 1.0f;
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof push, &push);
         vkCmdDraw(cmd, 6, 1, static_cast<std::uint32_t>(tris * 3), 0);
