@@ -229,7 +229,7 @@ bool Offscreen::render(Renderer& renderer, const Frame& frame, const FrameGeomet
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
-    if (vkQueueSubmit(ctx_->queue(), 1, &si, fence_) != VK_SUCCESS) {
+    if (locked_submit(*ctx_, 1, &si, fence_) != VK_SUCCESS) {
         error_ = "vkQueueSubmit failed";
         return false;
     }
@@ -291,7 +291,7 @@ bool Offscreen::copy_to_host() {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
-    if (vkQueueSubmit(ctx_->queue(), 1, &si, fence_) != VK_SUCCESS)
+    if (locked_submit(*ctx_, 1, &si, fence_) != VK_SUCCESS)
         return false;
     return vkWaitForFences(ctx_->device(), 1, &fence_, VK_TRUE, 1'000'000'000ull) == VK_SUCCESS;
 }

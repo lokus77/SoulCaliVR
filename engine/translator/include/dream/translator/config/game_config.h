@@ -26,6 +26,7 @@ struct GameConfig {
     std::filesystem::path dir;  // directory of the config file; relative paths resolve against it
 
     std::string id, title, region, product;
+    std::string language;  // [game] language: the console language the synthesised flash records
     std::string sha1_1st_read, chd_sha1;
     std::optional<std::filesystem::path>
         disc_image;  // [disc] image, resolved; the GDI/CHD to mount

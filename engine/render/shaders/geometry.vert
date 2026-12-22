@@ -14,6 +14,8 @@ layout(push_constant) uniform Push {
     vec4 fog_vert;    // used by the fragment shader
     vec4 fog_ram;
     vec4 clip;
+    vec4 eye;     // stereo: eye offset x, y, distance ratio (0: off), convergence w0
+    float plane;  // stereo: fixed depth of a 2D strip, or -1
 } push;
 
 layout(location = 0) in vec3 in_pos;   // x, y in pixels; z is 1/w
@@ -27,11 +29,21 @@ layout(location = 1) out vec4 v_offset;
 layout(location = 2) out vec3 v_uv;  // xy over w, and 1/w in z
 layout(location = 3) out float v_fog;
 
+// The screen as a window seen from another eye (stereo.h). eye.z = 0: the game's own picture.
+vec4 place(vec3 pos) {
+    const vec2 q = pos.xy * push.scale + push.offset;
+    if (push.eye.z <= 0.0)
+        return vec4(q, 0.0, 1.0);
+    // The game sends vertices at the camera itself with an infinite 1/w.
+    const float zz = push.plane >= 0.0 ? push.plane : min(pos.z * push.eye.w, 4096.0);
+    return vec4(push.eye.xy * (1.0 - zz) + q * push.eye.z, 0.0, (push.eye.z - 1.0) * zz + 1.0);
+}
+
 void main() {
     const float inv_w = in_pos.z;
     v_base = in_base * inv_w;
     v_offset = in_offset * inv_w;
     v_uv = vec3(in_uv * inv_w, inv_w);
     v_fog = in_fog;
-    gl_Position = vec4(in_pos.xy * push.scale + push.offset, 0.0, 1.0);
+    gl_Position = place(in_pos);
 }

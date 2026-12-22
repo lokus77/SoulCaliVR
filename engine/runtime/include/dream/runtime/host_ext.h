@@ -92,6 +92,9 @@ struct HostControls {
     std::function<void()> quit;                  // end the run, as closing the window does
     std::function<void()> open_bindings;         // the controller binding screen (F1)
     std::function<void(float)> set_rumble;       // 0..1
+    // dreamcomp: a vibration pulse for a player (0-3) on top of the game's own: strength 0..1,
+    // milliseconds. Ignored while the game itself sends none (its vibration option is off).
+    std::function<void(unsigned, float, unsigned)> vibrate;
     std::function<void(bool)> set_fullscreen;
     std::function<bool()> fullscreen;
     std::function<void(float)> set_volume;       // 0..1, master output level

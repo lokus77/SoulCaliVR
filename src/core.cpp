@@ -254,6 +254,11 @@ public:
         if (file.empty())
             file = default_config_dir(id) / "settings.ini";
         g_settings.load(file);
+        // Controls live beside the settings (the launcher reads and writes the same file).
+        if (!has_flag(args, "--bindings")) {
+            args.push_back("--bindings");
+            args.push_back((file.parent_path() / "bindings.txt").string());
+        }
 
         if (!has_flag(args, "--config")) {
             // A packaged port keeps its config next to the executable; a build tree one level up.
@@ -282,7 +287,7 @@ public:
             const std::string key = kv.substr(0, eq);
             if (eq != std::string::npos &&
                 (key == "texture_pack" || key == "dump_textures" || key == "aspect" ||
-                 key == "fullscreen" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
+                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
                  key == "fps" || key == "frame_timing" || key == "latency"))
                 g_settings.set(key, kv.substr(eq + 1));
         }
@@ -311,6 +316,17 @@ public:
         }
         if (g_settings.get_bool("fullscreen", false) && !has_flag(args, "--fullscreen"))
             args.push_back("--fullscreen");
+        // PCVR (engine vk/xr.h): the picture also on a virtual screen in an OpenXR headset.
+        // vr: false, true (stereoscopic 3D) or flat; vr_depth: percent.
+        const bool vr_flat = g_settings.get("vr") == "flat";
+        if ((vr_flat || g_settings.get_bool("vr", false)) && !has_flag(args, "--vr"))
+            args.push_back("--vr");
+        if (vr_flat && !has_flag(args, "--vr-flat"))
+            args.push_back("--vr-flat");
+        if (!g_settings.get("vr_depth").empty() && !has_flag(args, "--vr-depth")) {
+            args.push_back("--vr-depth");
+            args.push_back(g_settings.get("vr_depth"));
+        }
         // Frame rate (docs/INTERPOLATION.md): auto blends a frame between game frames on displays
         // above 60 Hz; 120 forces it; 60 is the game's own rate only.
         if (!has_flag(args, "--interpolate") && !has_flag(args, "--interpolate-auto")) {

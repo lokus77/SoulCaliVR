@@ -337,7 +337,11 @@ Reply VibrationPack::handle(std::uint8_t command, const std::uint32_t* args, std
             else if (!(condition & 0x0800u))
                 inc = 0;  // neither EXH nor INH: constant
             const bool continuous = condition & 1u;
-            const float strength = std::min(1.0f, static_cast<float>(pos + neg) / 7.0f);
+            float strength = std::min(1.0f, static_cast<float>(pos + neg) / 7.0f);
+            // Switched on at intensity 0 is the lowest level, not off: Soulcalibur sends
+            // 0x00270011 when the player's own blow lands and 0x00000010 to stop.
+            if (pos + neg == 0 && continuous && freq > 0)
+                strength = 0.5f / 7.0f;
             unsigned ms = auto_stop_ms;
             if (freq > 0 && (!continuous || inc != 0)) {
                 const unsigned steps = inc ? static_cast<unsigned>(std::abs(inc)) * std::max(pos, neg) : 1u;

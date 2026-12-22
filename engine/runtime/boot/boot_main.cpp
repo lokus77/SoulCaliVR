@@ -58,12 +58,15 @@
 #include "dream/render/display_list.h"
 #include "dream/render/framebuffer.h"
 #include "dream/render/interpolate.h"
+#include "dream/render/rumble.h"
+#include "dream/render/stereo.h"
 #include "dream/render/input_menu.h"
 #include "dream/render/overlay.h"
 #include "dream/render/vk/offscreen.h"
 #include "dream/render/vk/present.h"
 #include "dream/render/vk/renderer.h"
 #include "dream/render/vk/window.h"
+#include "dream/render/vk/xr.h"
 #endif
 
 namespace {
@@ -338,7 +341,7 @@ struct Live {
         target_size(render_aspect_, w, h);
         if (w == offscreen.width() && h == offscreen.height())
             return;
-        vkDeviceWaitIdle(window.context().device());
+        window.context().wait_idle();
         const bool readback = offscreen.readback;
         offscreen.destroy();
         offscreen.readback = readback;
@@ -353,9 +356,76 @@ struct Live {
             interp_ready = false;
             have_prev = false;
         }
+        if (stereo_on)
+            create_eyes(w, h);
         await_render = true;
         std::printf("window: render target now %ux%u (aspect %.3f)\n", w, h,
                     static_cast<double>(render_aspect_));
+    }
+
+    static double now_s() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    // Vibration (dreamcomp, render/rumble.h): each player's level to the pad, and player 1's to
+    // the VR controllers. On every command and every vblank.
+    void send_rumble() {
+        constexpr unsigned kMs = static_cast<unsigned>(dream::render::RumbleMix::kPulse * 1000.0);
+        for (unsigned p = 0; p < rumble_mix.size(); ++p) {
+            float v = 0.0f;
+            if (!rumble_mix[p].update(now_s(), v))
+                continue;
+            window.rumble(p, v, kMs);
+            if (vr_on && p == 0) {
+                // Scaled to off, it is off: the headset raises weak pulses.
+                const float s = std::clamp(v * window.rumble_scale, 0.0f, 1.0f);
+                xr.rumble(s, s > 0.0f ? kMs : 0u);
+            }
+            static const bool log = std::getenv("DREAM_RUMBLE_LOG") != nullptr;
+            if (log)
+                std::printf("rumble: frame %llu player %u level %.2f\n",
+                            static_cast<unsigned long long>(guest_frame), p + 1,
+                            static_cast<double>(v));
+        }
+    }
+
+    // PCVR in 3D (dreamcomp, render/stereo.h): a target per eye, at the render's own size.
+    void create_eyes(std::uint32_t w, std::uint32_t h) {
+        stereo_on = true;
+        eyes_ready = false;
+        for (auto& e : eye_off) {
+            e.destroy();
+            e.readback = false;
+            if (!e.create(window.context(), w, h)) {
+                std::fprintf(stderr, "xr: no 3D, only the flat screen: %s\n", e.error().c_str());
+                stereo_on = false;
+                return;
+            }
+        }
+    }
+
+    // The frame as each eye sees it through the screen. Before the window's own render, so the
+    // renderer's counters are left describing that one.
+    void render_eyes(const dream::render::Frame& frame) {
+        eyes_ready = false;
+        dream::render::StereoEye eyes[2];
+        if (vr_preview) {
+            // Eyes 64 mm apart before a 3.2 m screen, moved sideways by --vr-preview's metres.
+            for (int i = 0; i < 2; ++i)
+                eyes[i] = {(vr_preview_x + (i ? 0.032f : -0.032f)) / 1.6f, 0.0f, 1.0f};
+        } else if (!xr.eye_views(eyes)) {
+            return;
+        }
+        dream::render::plan_stereo(frame, stereo_plan);
+        for (int i = 0; i < 2; ++i) {
+            dream::render::vk::FrameGeometry g = geometry;
+            g.stereo = &stereo_plan;
+            g.eye = eyes[i];
+            if (!eye_off[i].render(renderer, frame, g))
+                return;
+        }
+        eyes_ready = true;
+        ++stereo_frames;
     }
 
     bool start(unsigned scale, bool validation, const std::string& title,
@@ -370,6 +440,13 @@ struct Live {
             static_cast<std::uint32_t>(static_cast<float>(kGuestWidth * scale) * wide + 0.5f);
         const std::uint32_t h = kGuestHeight * scale;
         const std::uint32_t win_w = static_cast<std::uint32_t>(720.0f * (render_aspect > 0.0f ? render_aspect : 4.0f / 3.0f));
+        // OpenXR first: it chooses the GPU and adds Vulkan extensions the context must enable.
+        if (want_vr) {
+            std::string xr_error;
+            vr_ready = xr.init(xr_error);
+            if (!vr_ready)
+                std::printf("xr: %s; playing on the monitor only\n", xr_error.c_str());
+        }
         if (!window.create(title.c_str(), win_w, 720, validation)) {
             error = window.error();
             return false;
@@ -426,6 +503,19 @@ struct Live {
         std::printf("window: %s, drawing at %ux%u\n", window.context().caps().device_name.c_str(),
                     w, h);
         std::printf("window: presenting through %s\n", window.present_path().c_str());
+        if (vr_ready) {
+            if (vr_distance > 0.0f)
+                xr.distance = vr_distance;
+            if (vr_size > 0.0f)
+                xr.screen_width = vr_size;
+            xr.depth = vr_depth;
+            std::string xr_error;
+            vr_on = xr.start(window.context(), w, h, xr_error);
+            if (!vr_on)
+                std::printf("xr: %s; playing on the monitor only\n", xr_error.c_str());
+        }
+        if ((vr_on && vr_3d) || vr_preview)
+            create_eyes(w, h);
         return true;
     }
 
@@ -492,6 +582,8 @@ struct Live {
             have_prev = true;
         }
         await_render = false;
+        if (stereo_on)
+            render_eyes(frame);
         if (!offscreen.render(renderer, frame, geometry)) {
             if (!reported_error) {
                 reported_error = true;
@@ -568,6 +660,7 @@ struct Live {
         input_polled = false;
         if (!window_open)
             return false;
+        send_rumble();
         retarget();
         update_counter(guest_cycles);
         pump_menu();
@@ -665,6 +758,17 @@ struct Live {
             from_renderer && !offscreen.readback && !show_fps && !menu.is_open() && !cpu_overlay;
         const std::uint32_t* source =
             direct ? nullptr : (from_renderer ? offscreen.pixels() : pixels.data());
+        // The headset gets the game's own picture, without the monitor's overlays.
+        if (vr_on) {
+            if (stereo_on && eyes_ready && from_renderer)
+                xr.publish_stereo(eye_off[0].colour_image(), eye_off[1].colour_image(),
+                                  eye_off[0].width(), eye_off[0].height());
+            else if (direct)
+                xr.publish_image(offscreen.colour_image(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 offscreen.width(), offscreen.height());
+            else if (source)
+                xr.publish_pixels(source, shown.width, shown.height);
+        }
         // Composited into the frame as it is handed to the GPU, so it costs no extra copy of the
         // picture. Deliberately not into the buffers screenshot() and capture() read: F12 and F11
         // are meant to produce the game's own pixels, which is what makes one comparable with
@@ -954,6 +1058,24 @@ struct Live {
         char name[64];
         std::snprintf(name, sizeof name, "screenshot-%03u.ppm", screenshots++);
         screenshot_to(name);
+        if (vr_preview && eyes_ready)
+            for (int e = 0; e < 2; ++e) {
+                char eye_name[64];
+                std::snprintf(eye_name, sizeof eye_name, "screenshot-%03u-%c.ppm", screenshots - 1,
+                              e ? 'R' : 'L');
+                const std::uint32_t* src = eye_off[e].pixels();
+                FILE* f = src ? std::fopen(eye_name, "wb") : nullptr;
+                if (!f)
+                    continue;
+                std::fprintf(f, "P6\n%u %u\n255\n", eye_off[e].width(), eye_off[e].height());
+                const std::size_t n = static_cast<std::size_t>(eye_off[e].width()) * eye_off[e].height();
+                std::vector<unsigned char> rgb(n * 3);
+                for (std::size_t i = 0; i < n; ++i)
+                    for (int c = 0; c < 3; ++c)
+                        rgb[i * 3 + c] = static_cast<unsigned char>(src[i] >> (8 * c));
+                std::fwrite(rgb.data(), 1, rgb.size(), f);
+                std::fclose(f);
+            }
         // DREAM_SHOT_INTERP=1 (dreamcomp): also the interpolated frame drawn before this one.
         if (interpolate && interp_rendered && std::getenv("DREAM_SHOT_INTERP")) {
             if (const std::uint32_t* src = interp_off.pixels()) {
@@ -1075,6 +1197,21 @@ struct Live {
     dream::render::vk::Window window;
     dream::render::vk::Renderer renderer;
     dream::render::vk::Offscreen offscreen;
+    // PCVR (dreamcomp, --vr): the picture on a virtual screen in an OpenXR headset. Declared after
+    // the window so it is torn down first, while the Vulkan context still exists.
+    dream::render::vk::XrScreen xr;
+    bool want_vr = false, vr_ready = false, vr_on = false;
+    float vr_distance = 0.0f, vr_size = 0.0f, vr_depth = 1.0f;
+    bool vr_3d = true;
+    std::array<dream::render::RumbleMix, 4> rumble_mix;
+    std::uint64_t rumbles = 0;  // vibrations the game asked for
+    float rumble_max = 0.0f;
+    bool vr_preview = false;  // --vr-preview: draw the eyes without a headset, for screenshots
+    float vr_preview_x = 0.0f;
+    bool stereo_on = false, eyes_ready = false;
+    std::uint64_t stereo_frames = 0;
+    dream::render::StereoPlan stereo_plan;
+    dream::render::vk::Offscreen eye_off[2];
     // Geometry interpolation (dreamcomp, docs/INTERPOLATION.md): --interpolate.
     bool interpolate = false, pace_interpolation = true, have_prev = false, interp_ready = false;
     unsigned scale_ = 1;
@@ -1549,6 +1686,14 @@ void usage(const char* argv0, std::FILE* out) {
         "  --scale N              draw at N times the guest's 640x480 (1 to 8, default 1)\n"
         "  --render-aspect A      render target shape for anamorphic widescreen (e.g. 1.7778)\n"
         "  --fullscreen           start fullscreen (Alt+Enter toggles)\n"
+        "  --vr                   also show the game on a virtual screen in an OpenXR headset,\n"
+        "                         played with its controllers (dreamcomp, vk/xr.h)\n"
+        "  --vr-distance M        metres to the virtual screen (2.5)\n"
+        "  --vr-size M            width of the virtual screen in metres (3.2)\n"
+        "  --vr-flat              the screen shows the plain picture instead of stereoscopic 3D\n"
+        "  --vr-depth N           strength of the 3D and of head movement, percent (100)\n"
+        "  --vr-preview M         no headset: draw both eyes, the head M metres to the right;\n"
+        "                         screenshots also write them as -L and -R\n"
         "  --interpolate          draw a blended frame between two game frames (needs a display\n"
         "                         above 60 Hz to be seen; docs/INTERPOLATION.md in dreamcomp)\n"
         "  --interpolate-auto     the same, only when the window's display is above 60 Hz\n"
@@ -1575,6 +1720,8 @@ void usage(const char* argv0, std::FILE* out) {
         "  --texture-pack DIR     replace textures with DIR/**/*_<hash>.png (with --window;\n"
         "                         dreamcomp docs/TEXTURE-PACKS.md)\n"
         "  --dump-textures DIR    write each distinct texture once as DIR/<w>x<h>_<fmt>_<hash>.png\n"
+        "  --language NAME        console language of a synthesised flash: Japanese, English,\n"
+        "                         German, French, Spanish, Italian ([game] language; English)\n"
         "  --flash FILE           a 128 KB console flash image; without it one is synthesised\n"
         "                         Created, blank and formatted, if the path does not exist. A "
         "file\n"
@@ -1720,6 +1867,8 @@ int main(int argc, char** argv) {
     bool bindings_file_set = false;
     std::string flash_dump;           // --dump-flash FILE: write the flash out at the stop, so a
                                       // synthesised one can be compared against a reference.
+    std::string language_name;        // --language NAME: console language in a synthesised flash
+                                      // (overrides [game] language; default English)
     std::string flash_image;          // --flash FILE: a 128 KB console flash image. The runtime
                                       // synthesises one when this is absent, which is enough for
                                       // some titles and not others: a title that reads the user's
@@ -1734,6 +1883,9 @@ int main(int argc, char** argv) {
     int volume_percent = 100;  // --volume N (dreamcomp): master output level
     bool soft_clip = false;    // --soft-clip (dreamcomp): round loud peaks off instead of clipping
     bool fullscreen = false;              // --fullscreen (dreamcomp); Alt+Enter toggles
+    bool vr = false;                      // --vr (dreamcomp): OpenXR virtual screen
+    float vr_distance = 0.0f, vr_size = 0.0f, vr_depth = 100.0f, vr_preview_x = 0.0f;
+    bool vr_flat = false, vr_preview = false;
     bool interpolate_frames = false;      // --interpolate (dreamcomp): a blended frame between renders
     bool interpolate_auto = false;        // --interpolate-auto: only on displays above 60 Hz
     bool sync_display = false;            // --sync-display (dreamcomp): pace at the display's rate
@@ -1853,6 +2005,8 @@ int main(int argc, char** argv) {
             bindings_file_set = true;
         } else if (!std::strcmp(argv[i], "--flash") && i + 1 < argc) {
             flash_image = argv[++i];
+        } else if (!std::strcmp(argv[i], "--language") && i + 1 < argc) {
+            language_name = argv[++i];
         } else if (!std::strcmp(argv[i], "--dump-flash") && i + 1 < argc) {
             flash_dump = argv[++i];
         } else if (!std::strcmp(argv[i], "--disc") && i + 1 < argc)
@@ -1931,6 +2085,20 @@ int main(int argc, char** argv) {
             render_aspect = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--fullscreen"))
             fullscreen = true;
+        else if (!std::strcmp(argv[i], "--vr"))
+            vr = true;
+        else if (!std::strcmp(argv[i], "--vr-distance") && i + 1 < argc)
+            vr_distance = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--vr-size") && i + 1 < argc)
+            vr_size = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--vr-flat"))
+            vr_flat = true;
+        else if (!std::strcmp(argv[i], "--vr-depth") && i + 1 < argc)
+            vr_depth = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--vr-preview") && i + 1 < argc) {
+            vr_preview = true;
+            vr_preview_x = std::strtof(argv[++i], nullptr);
+        }
         else if (!std::strcmp(argv[i], "--interpolate"))
             interpolate_frames = true;
         else if (!std::strcmp(argv[i], "--interpolate-auto"))
@@ -2055,7 +2223,18 @@ int main(int argc, char** argv) {
     // reads the factory partition should not be told it is running on a Japanese machine because
     // that happened to be the hardcoded default.
     const auto region = dream::hle::region_from_name(cfg.region);
-    bios.set_locale(dream::hle::Language::English, region, dream::hle::broadcast_for(region));
+    auto language = dream::hle::Language::English;
+    if (language_name.empty())
+        language_name = cfg.language;
+    if (!language_name.empty() && !dream::hle::language_from_name(language_name, language)) {
+        std::fprintf(stderr,
+                     "language %s: expected Japanese, English, German, French, Spanish or Italian\n",
+                     language_name.c_str());
+        return 2;
+    }
+    if (!language_name.empty())
+        std::printf("console language: %s\n", language_name.c_str());
+    bios.set_locale(language, region, dream::hle::broadcast_for(region));
     sys.install();
     bios.setup_boot(cfg.entry);
     const std::vector<std::uint8_t> ipbin(sys.memory.ram() + 0x8000, sys.memory.ram() + 0x10000);
@@ -2333,6 +2512,13 @@ int main(int argc, char** argv) {
         live->capture_at = capture_at;
         // The window names the title being run. The config is the only place that name is written
         // down for a human, and a config without one still gets a window with a name on it.
+        live->want_vr = vr;
+        live->vr_distance = vr_distance;
+        live->vr_size = vr_size;
+        live->vr_depth = std::clamp(vr_depth, 0.0f, 300.0f) / 100.0f;
+        live->vr_3d = !vr_flat;
+        live->vr_preview = vr_preview;
+        live->vr_preview_x = vr_preview_x;
         if (!live->start(
                 scale, validation,
                 cfg.title.empty() ? std::string("Dream Recomp") : cfg.title + " - Dream Recomp",
@@ -2388,6 +2574,12 @@ int main(int argc, char** argv) {
                 if (!lp->menu.is_open())
                     lp->open_menu();
             };
+            hc.vibrate = [lp](unsigned player, float strength, unsigned ms) {
+                if (player < lp->rumble_mix.size()) {
+                    lp->rumble_mix[player].hit(lp->now_s(), strength, ms / 1000.0);
+                    lp->send_rumble();
+                }
+            };
             hc.set_rumble = [lp](float v) { lp->window.rumble_scale = std::clamp(v, 0.0f, 1.0f); };
             hc.set_fullscreen = [lp](bool on) { lp->window.set_fullscreen(on); };
             hc.fullscreen = [lp] { return lp->window.fullscreen(); };
@@ -2407,7 +2599,19 @@ int main(int argc, char** argv) {
         if (rumble_percent != 100)
             std::printf("rumble: %d%%\n", rumble_percent);
         rumble_fn = [&live](unsigned port, float strength, unsigned ms) {
-            live->window.rumble(port, strength, ms);
+            if (port >= live->rumble_mix.size())
+                return;
+            live->rumble_mix[port].game(live->now_s(), strength, ms / 1000.0);
+            live->send_rumble();
+            static const bool log = std::getenv("DREAM_RUMBLE_LOG") != nullptr;
+            if (log)
+                std::printf("rumble: frame %llu port %u strength %.2f for %u ms\n",
+                            static_cast<unsigned long long>(live->guest_frame), port,
+                            static_cast<double>(strength), ms);
+            if (strength > 0.0f) {
+                ++live->rumbles;
+                live->rumble_max = std::max(live->rumble_max, strength);
+            }
         };
         if (live->overlays.empty())
             std::printf("F1 (or a pad's select button) opens the controller bindings\n");
@@ -3046,6 +3250,17 @@ int main(int argc, char** argv) {
                 "%.1f ms loading), %u dumped (%.1f ms writing)\n",
                 static_cast<unsigned long long>(r.hashed), r.hash_ms, r.replaced,
                 r.replace_failed, r.load_ms, r.dumped, r.dump_ms);
+        if (live->rumbles)
+            std::printf("rumble: %llu vibrations asked for, strongest %.2f\n",
+                        static_cast<unsigned long long>(live->rumbles),
+                        static_cast<double>(live->rumble_max));
+        if (live->stereo_on)
+            std::printf("stereo: %llu frames drawn for both eyes; last: convergence %.3f, HUD at %.2f, "
+                        "%u 2D strips%s\n",
+                        static_cast<unsigned long long>(live->stereo_frames),
+                        static_cast<double>(live->stereo_plan.w0),
+                        static_cast<double>(live->stereo_plan.hud_zz), live->stereo_plan.flat_strips,
+                        live->stereo_plan.two_d ? ", a 2D screen" : "");
         if (live->interpolate)
             std::printf(
                 "interpolation: %llu blended frames drawn, %llu presented, %llu camera cuts; "

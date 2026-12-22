@@ -93,6 +93,7 @@ bool finish(const toml::table& t, const std::filesystem::path& dir, GameConfig& 
         !get_str(t["game"]["title"], "game.title", c.title, error, true) ||
         !get_str(t["game"]["region"], "game.region", c.region, error, false) ||
         !get_str(t["game"]["product"], "game.product", c.product, error, false) ||
+        !get_str(t["game"]["language"], "game.language", c.language, error, false) ||
         !get_str(t["disc"]["sha1_1st_read"], "disc.sha1_1st_read", c.sha1_1st_read, error, false) ||
         !get_str(t["disc"]["chd_sha1"], "disc.chd_sha1", c.chd_sha1, error, false))
         return false;

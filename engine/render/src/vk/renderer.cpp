@@ -100,8 +100,22 @@ struct PushConstants {
     float fog_vert[4];  // FOG_COL_VERT (per-vertex fog), RGBA
     float fog_ram[4];   // FOG_COL_RAM (table fog), RGBA
     float clip[4];      // user clip mode 3: discard inside this rectangle (target pixels)
+    float eye[4];       // stereo (stereo.h): eye x, y, distance ratio (0: off), w0
+    float plane;        // stereo: the depth a 2D strip is drawn at, or -1
 };
 static_assert(offsetof(PushConstants, fog_vert) == 32, "push constants must match the shaders");
+static_assert(offsetof(PushConstants, eye) == 80 && offsetof(PushConstants, plane) == 96,
+              "push constants must match the shaders");
+
+void set_eye(PushConstants& push, const FrameGeometry& g) {
+    push.plane = -1.0f;
+    if (!g.stereo)
+        return;
+    push.eye[0] = g.eye.x;
+    push.eye[1] = g.eye.y;
+    push.eye[2] = g.eye.r;
+    push.eye[3] = g.stereo->w0;
+}
 
 // What identifies a texture within one frame: the control word, plus the TSP bits that carry the
 // size. Everything the sampler reads is decided per texture in prepare(), so it does not belong
@@ -412,8 +426,8 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
     }
     const VkDeviceSize bytes = staging_.size() * sizeof(float);
     // A ring of vertex buffers (dreamcomp): with renders pipelined, and with an interpolated
-    // frame drawn beside each real one, the buffer a previous draw is still reading must not be
-    // rewritten. Each target waits for its own previous frame, so four in rotation suffice.
+    // frame and two eyes drawn beside each real one, the buffer a previous draw is still reading must not be
+    // rewritten. Each target waits for its own previous frame, so two per target suffice.
     HostBuffer& vertices_ = vertex_ring_[ring_next_];
     ring_next_ = (ring_next_ + 1) % kVertexRing;
     if (!vertices_.ensure(*ctx_, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
@@ -427,6 +441,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
     push.scale[1] = 2.0f / geometry.height;
     push.offset[0] = -1.0f - 2.0f * geometry.left / geometry.width;
     push.offset[1] = -1.0f - 2.0f * geometry.top / geometry.height;
+    set_eye(push, geometry);
     // Fog colours: RGBA8888 with red in the low byte (fog.h).
     for (int c = 0; c < 4; ++c) {
         push.fog_vert[c] =
@@ -455,17 +470,23 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
         float depth;  // 1/w: larger is nearer
         bool blended;
         bool alpha_test;
+        float plane;  // stereo: see StereoPlan::planes
     };
     std::vector<Item> items;
     const auto add_list = [&](ListType list, bool blended, bool alpha_test) {
-        for (const Polygon& p : frame.lists[static_cast<unsigned>(list)]) {
+        const unsigned li = static_cast<unsigned>(list);
+        for (std::size_t pi = 0; pi < frame.lists[li].size(); ++pi) {
+            const Polygon& p = frame.lists[li][pi];
+            const float plane = geometry.stereo && pi < geometry.stereo->planes[li].size()
+                                    ? geometry.stereo->planes[li][pi]
+                                    : -1.0f;
             // Sort key (dreamcomp): the farthest point, as Flycast's sorter uses (minZ): a large
             // strip reaching toward the camera must not be drawn over what lies in front of
             // most of it.
             float nearest = 1e30f;
             for (std::uint32_t i = 0; i < p.count; ++i)
                 nearest = std::min(nearest, frame.vertices[p.first + i].z);
-            items.push_back({&p, nearest, blended, alpha_test});
+            items.push_back({&p, nearest, blended, alpha_test, plane});
         }
     };
     add_list(ListType::Opaque, false, false);
@@ -482,13 +503,24 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
     const float sy = static_cast<float>(target.height) / geometry.height;
     const VkRect2D full_scissor{{0, 0}, target};
     VkRect2D scissor_now = full_scissor;
-    auto clip_rect = [&](const Polygon& p) {
-        const float x0 = std::max(0.0f, (static_cast<float>(p.clip_x0) - geometry.left) * sx);
-        const float y0 = std::max(0.0f, (static_cast<float>(p.clip_y0) - geometry.top) * sy);
-        const float x1 = std::min(static_cast<float>(target.width),
+    auto clip_rect = [&](const Polygon& p, float plane) {
+        float x0 = std::max(0.0f, (static_cast<float>(p.clip_x0) - geometry.left) * sx);
+        float y0 = std::max(0.0f, (static_cast<float>(p.clip_y0) - geometry.top) * sy);
+        float x1 = std::min(static_cast<float>(target.width),
                                   (static_cast<float>(p.clip_x1) - geometry.left) * sx);
-        const float y1 = std::min(static_cast<float>(target.height),
+        float y1 = std::min(static_cast<float>(target.height),
                                   (static_cast<float>(p.clip_y1) - geometry.top) * sy);
+        // Stereo: the window a 2D piece is cut to moves with the piece.
+        if (geometry.stereo && plane >= 0.0f && plane != 1.0f) {
+            auto move = [&](float v, float size, float eye) {
+                const float n = stereo_project(2.0f * v / size - 1.0f, eye, geometry.eye.r, plane);
+                return std::clamp((n + 1.0f) * 0.5f * size, 0.0f, size);
+            };
+            x0 = move(x0, static_cast<float>(target.width), geometry.eye.x);
+            x1 = move(x1, static_cast<float>(target.width), geometry.eye.x);
+            y0 = move(y0, static_cast<float>(target.height), geometry.eye.y);
+            y1 = move(y1, static_cast<float>(target.height), geometry.eye.y);
+        }
         VkRect2D r{};
         r.offset = {static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0)};
         r.extent = {static_cast<std::uint32_t>(std::max(0.0f, x1 - x0)),
@@ -568,7 +600,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
             push.mode |= 64;
         {
             const std::uint32_t mode = clip_off ? 0u : (p.tile_clip & 3u);
-            const VkRect2D want = mode == 2 ? clip_rect(p) : full_scissor;
+            const VkRect2D want = mode == 2 ? clip_rect(p, item.plane) : full_scissor;
             if (want.offset.x != scissor_now.offset.x || want.offset.y != scissor_now.offset.y ||
                 want.extent.width != scissor_now.extent.width ||
                 want.extent.height != scissor_now.extent.height) {
@@ -576,7 +608,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
                 scissor_now = want;
             }
             if (mode == 3) {
-                const VkRect2D r = clip_rect(p);
+                const VkRect2D r = clip_rect(p, item.plane);
                 push.mode |= 512;
                 push.clip[0] = static_cast<float>(r.offset.x);
                 push.clip[1] = static_cast<float>(r.offset.y);
@@ -589,6 +621,7 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
         if (item.blended)
             ++blended_polygons;
         push.alpha_ref = geometry.alpha_ref;
+        push.plane = item.plane;
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof push, &push);
         vkCmdDraw(cmd, p.count, 1, p.first, 0);
@@ -768,6 +801,7 @@ void Renderer::draw_modifier_volumes(VkCommandBuffer cmd, const Frame& frame,
     push.scale[1] = 2.0f / geometry.height;
     push.offset[0] = -1.0f - 2.0f * geometry.left / geometry.width;
     push.offset[1] = -1.0f - 2.0f * geometry.top / geometry.height;
+    set_eye(push, geometry);
     push.alpha_ref = 1.0f - geometry.shadow_scale;
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        sizeof push, &push);
@@ -803,8 +837,12 @@ void Renderer::draw_modifier_volumes(VkCommandBuffer cmd, const Frame& frame,
         }
         first = end;
     }
-    if (bind(modvol_pipeline(ModVol::Final, 0)))
+    if (bind(modvol_pipeline(ModVol::Final, 0))) {
+        push.plane = 1.0f;  // the quad covers the screen, whichever eye sees it
+        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof push, &push);
         vkCmdDraw(cmd, 6, 1, static_cast<std::uint32_t>(tris * 3), 0);
+    }
     modifier_triangles = static_cast<std::uint32_t>(tris);
     vkCmdBindVertexBuffers(cmd, 0, 1, &geometry_buffer, &zero);
 }
@@ -897,7 +935,7 @@ void Renderer::save_pipeline_cache() {
 void Renderer::destroy() {
     if (!ctx_ || !ctx_->device())
         return;
-    vkDeviceWaitIdle(ctx_->device());
+    ctx_->wait_idle();
     save_pipeline_cache();
     if (pipeline_cache_) {
         vkDestroyPipelineCache(ctx_->device(), pipeline_cache_, nullptr);

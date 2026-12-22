@@ -56,6 +56,7 @@ public:
     // false: render() leaves the colour image ready to sample (sampled_view()) and skips the copy.
     bool readback = true;
     VkImageView sampled_view() const noexcept { return colour_.view(); }
+    VkImage colour_image() const noexcept { return colour_.image(); }  // dreamcomp (VR)
     bool has_frame() const noexcept { return frames > 0; }
 
     const std::string& error() const noexcept { return error_; }

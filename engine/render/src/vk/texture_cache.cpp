@@ -108,7 +108,7 @@ void TextureCache::begin_frame() {
 void TextureCache::invalidate() {
     if (!ctx_ || !ctx_->device())
         return;
-    vkDeviceWaitIdle(ctx_->device());
+    ctx_->wait_idle();
     for (auto& [key, e] : entries_) free_entry(e);
     entries_.clear();
     free_retired(true);

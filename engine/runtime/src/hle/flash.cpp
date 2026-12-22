@@ -59,6 +59,17 @@ void Flash::erase_partition(unsigned part) {
         std::memset(data_ + off, 0xFF, size);
 }
 
+bool language_from_name(std::string_view name, Language& out) noexcept {
+    static constexpr std::string_view kNames[] = {"Japanese", "English", "German",
+                                                  "French",   "Spanish", "Italian"};
+    for (std::size_t i = 0; i < sizeof kNames / sizeof kNames[0]; ++i)
+        if (name == kNames[i]) {
+            out = static_cast<Language>(i);
+            return true;
+        }
+    return false;
+}
+
 Region region_from_name(std::string_view name) noexcept {
     if (name == "Japan")
         return Region::Japan;

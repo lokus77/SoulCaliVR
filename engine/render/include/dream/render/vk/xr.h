@@ -1,0 +1,87 @@
+// PCVR through OpenXR (dreamcomp): the game on a large virtual screen in a headset, played with
+// the headset's controllers.
+//
+// The frame the window shows is copied into an OpenXR swapchain and
+// submitted as a quad layer, so the runtime's compositor places it in the world and re-projects it
+// at the headset's own refresh rate; the game keeps its own 60 Hz. A thread of its own runs the
+// OpenXR frame loop, so the headset's pacing (72-120 Hz) never throttles the guest, and submits on
+// a second Vulkan queue where the GPU offers one (ContextHooks::second_queue).
+//
+// The controllers become pad input for player 0 (ExternalPad, merged by Window::poll()):
+//
+//   left stick         analogue stick, and the d-pad past half travel
+//   A B X Y            A B X Y
+//   triggers           the analogue triggers
+//   left menu button   Start (also: left stick click)
+//   right stick        up/down: screen size, left/right: screen distance
+//   right stick click  recentre the screen in front of you
+//
+// Order: init() before the window is created (it fills ContextHooks with the extensions and the
+// GPU the runtime wants), start() once the context exists, then publish_*() from the game thread
+// after every presented frame. Built without OpenXR, init() just fails.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "dream/render/stereo.h"
+
+#include <vulkan/vulkan.h>
+
+namespace dream::render::vk {
+
+class Context;
+
+class XrScreen {
+public:
+    XrScreen();
+    ~XrScreen();
+    XrScreen(const XrScreen&) = delete;
+    XrScreen& operator=(const XrScreen&) = delete;
+
+    // Whether this build has OpenXR at all.
+    static bool compiled() noexcept;
+
+    // Creates the OpenXR instance and finds a headset. Call before Window::create(). False with
+    // `error` set when there is no runtime or no headset; the game then runs on the monitor only.
+    bool init(std::string& error);
+    // Session, swapchain (`width` x `height`, the resolution of the picture in the headset),
+    // controllers and the frame thread. `ctx` must have been created after init().
+    bool start(Context& ctx, std::uint32_t width, std::uint32_t height, std::string& error);
+    void stop();
+
+    // Hands the latest frame to the headset. Game thread only. `image` is a colour image the
+    // renderer has finished with, in `layout` (SHADER_READ_ONLY_OPTIMAL or
+    // TRANSFER_SRC_OPTIMAL), and is left in that same layout.
+    void publish_image(VkImage image, VkImageLayout layout, std::uint32_t width,
+                       std::uint32_t height);
+    // The same for a frame that only exists on the host: width * height RGBA8888, row 0 on top.
+    // Stereo (stereo.h): the screen becomes a window on the scene. eye_views() says where the
+    // player's eyes are relative to it, left then right; the caller draws the frame for each and
+    // hands both over with publish_stereo() (images in SHADER_READ_ONLY_OPTIMAL). eye_views() is
+    // false until the headset has been located.
+    bool eye_views(StereoEye out[2]) const;
+    void publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h);
+    // Strength of the depth effect and of head movement: 1 is true to life, 0 flat.
+    float depth = 1.0f;
+    void publish_pixels(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height);
+
+    // "VirtualDesktopXR 1.0.x", once init() succeeded.
+    std::string runtime_name() const;
+    // The headset asked the application to quit (the user closed it from the headset's menu).
+    // Vibrates both controllers: strength 0..1 for `ms` milliseconds, 0 stops. Any thread; the
+    // frame thread sends it, and a newer call replaces one not sent yet (render/rumble.h keeps pulses long enough).
+    void rumble(float strength, unsigned ms);
+    bool exit_requested() const noexcept;
+
+    // The screen: metres from the head when recentred, and width (height follows the picture).
+    float distance = 2.5f;
+    float screen_width = 3.2f;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m;
+};
+
+}  // namespace dream::render::vk

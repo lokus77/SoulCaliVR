@@ -5,6 +5,12 @@
 #include <mutex>
 #include <sstream>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 namespace dreamcomp {
 
 namespace {
@@ -22,8 +28,13 @@ std::string trim(const std::string& s) {
 std::filesystem::path default_config_dir(const std::string& port_id) {
     std::filesystem::path base;
 #if defined(_WIN32)
-    if (const char* appdata = std::getenv("APPDATA"))
-        base = appdata;
+    // Portable: settings, memory card, controls, mods and textures live beside the executable.
+    (void)port_id;
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        return std::filesystem::path(buf).parent_path();
+    return std::filesystem::current_path();
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"))
         base = std::filesystem::path(home) / "Library" / "Application Support";

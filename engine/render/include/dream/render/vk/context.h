@@ -6,6 +6,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,18 @@ struct DeviceCapabilities {
     std::string device_name;
 };
 
+// Requirements another API places on the context (dreamcomp; OpenXR's XR_KHR_vulkan_enable is
+// the user): extra instance and device extensions, the physical device to use, and a second queue
+// in the graphics family. Process-wide and read by Context::create(), so whoever needs them fills
+// them in before the window is created. Empty means the context's own choices.
+struct ContextHooks {
+    std::vector<std::string> instance_extensions;
+    std::vector<std::string> device_extensions;
+    std::function<VkPhysicalDevice(VkInstance)> physical_device;
+    bool second_queue = false;
+};
+ContextHooks& context_hooks();
+
 class Context {
 public:
     Context() = default;
@@ -46,6 +60,20 @@ public:
     VkPhysicalDevice physical_device() const noexcept { return physical_; }
     VkDevice device() const noexcept { return device_; }
     VkQueue queue() const noexcept { return queue_; }
+    // Submissions to queue() from more than one thread hold this (dreamcomp).
+    std::mutex& queue_mutex() const noexcept { return queue_mutex_; }
+    // vkDeviceWaitIdle holding both queue mutexes, which the specification requires once another
+    // thread submits to the second queue (dreamcomp).
+    void wait_idle() const {
+        std::scoped_lock lock(queue_mutex_, aux_mutex_);
+        vkDeviceWaitIdle(device_);
+    }
+    // The second queue ContextHooks::second_queue asked for, or queue() itself where the family
+    // has only one; aux_queue_mutex() is then queue_mutex(). aux_queue_index() is its index in
+    // queue_family().
+    VkQueue aux_queue() const noexcept { return aux_queue_ ? aux_queue_ : queue_; }
+    std::mutex& aux_queue_mutex() const noexcept { return aux_queue_ ? aux_mutex_ : queue_mutex_; }
+    std::uint32_t aux_queue_index() const noexcept { return aux_queue_ ? 1u : 0u; }
     std::uint32_t queue_family() const noexcept { return queue_family_; }
     const DeviceCapabilities& caps() const noexcept { return caps_; }
     const std::string& error() const noexcept { return error_; }
@@ -57,10 +85,19 @@ private:
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+    VkQueue aux_queue_ = VK_NULL_HANDLE;
+    mutable std::mutex queue_mutex_, aux_mutex_;
     VkDebugUtilsMessengerEXT debug_ = VK_NULL_HANDLE;
     std::uint32_t queue_family_ = 0;
     DeviceCapabilities caps_;
     std::string error_;
 };
+
+// vkQueueSubmit on the context's main queue, holding queue_mutex() (dreamcomp).
+inline VkResult locked_submit(const Context& c, std::uint32_t count, const VkSubmitInfo* si,
+                              VkFence fence) {
+    std::lock_guard<std::mutex> lock(c.queue_mutex());
+    return vkQueueSubmit(c.queue(), count, si, fence);
+}
 
 }  // namespace dream::render::vk

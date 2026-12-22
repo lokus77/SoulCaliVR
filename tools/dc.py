@@ -34,6 +34,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPS = os.path.join(ROOT, ".deps")
 SDL3_VERSION = "3.4.18"
+OPENXR_VERSION = "1.1.65"  # Khronos loader, for the PCVR mode (--vr)
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 
@@ -135,6 +136,8 @@ def cmd_doctor(_a) -> int:
         os.path.join(env["VULKAN_SDK"], "Bin", "glslc.exe") if env.get("VULKAN_SDK") else None)
     have("Vulkan SDK / glslc", bool(glslc and os.path.exists(glslc)), "winget install KhronosGroup.VulkanSDK")
     have("SDL3", bool(glob.glob(os.path.join(DEPS, "SDL3-*"))) or not IS_WIN, "python tools/dc.py deps")
+    have("OpenXR loader (optional, --vr)", bool(glob.glob(os.path.join(DEPS, "openxr-*"))) or not IS_WIN,
+         "python tools/dc.py deps")
     try:
         import pycdlib  # noqa: F401  (dcdisc tests)
         have("pycdlib (dcdisc tests)", True)
@@ -149,6 +152,19 @@ def cmd_doctor(_a) -> int:
 def cmd_deps(_a) -> int:
     os.makedirs(DEPS, exist_ok=True)
     if IS_WIN:
+        xr = os.path.join(DEPS, f"openxr-{OPENXR_VERSION}")
+        if os.path.isdir(xr):
+            print(f"OpenXR loader {OPENXR_VERSION} already in {xr}")
+        else:
+            url = (f"https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/"
+                   f"release-{OPENXR_VERSION}/openxr_loader_windows-{OPENXR_VERSION}.zip")
+            zpath = os.path.join(DEPS, "openxr.zip")
+            print(f"downloading {url}")
+            urllib.request.urlretrieve(url, zpath)
+            with zipfile.ZipFile(zpath) as z:
+                z.extractall(xr)
+            os.remove(zpath)
+            print(f"OpenXR loader -> {xr}")
         dst = os.path.join(DEPS, f"SDL3-{SDL3_VERSION}")
         if os.path.isdir(dst):
             print(f"SDL3 {SDL3_VERSION} already in {dst}")

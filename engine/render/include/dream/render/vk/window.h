@@ -2,6 +2,7 @@
 // renderer, and the probe draws a triangle to prove the stack works on this machine.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
@@ -53,6 +54,14 @@ enum class Control : unsigned {
     Back,
     Count
 };
+
+// Pad input from outside SDL (dreamcomp; the OpenXR controllers): a value from 0 to 1 per
+// PadControl, which poll() merges into the player's state as one more analogue source. Written
+// from any thread; poll() reads it.
+struct ExternalPad {
+    std::atomic<float> value[kPadControlCount]{};
+};
+ExternalPad& external_pad(unsigned player);
 
 class Window {
 public:

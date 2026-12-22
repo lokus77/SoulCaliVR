@@ -1,0 +1,1114 @@
+// See xr.h.
+#include "dream/render/vk/xr.h"
+
+#ifndef DREAM_HAVE_OPENXR
+
+namespace dream::render::vk {
+
+struct XrScreen::Impl {};
+XrScreen::XrScreen() = default;
+XrScreen::~XrScreen() = default;
+bool XrScreen::compiled() noexcept { return false; }
+bool XrScreen::init(std::string& error) {
+    error = "this build has no OpenXR";
+    return false;
+}
+bool XrScreen::start(Context&, std::uint32_t, std::uint32_t, std::string& error) {
+    error = "this build has no OpenXR";
+    return false;
+}
+void XrScreen::stop() {}
+void XrScreen::publish_image(VkImage, VkImageLayout, std::uint32_t, std::uint32_t) {}
+void XrScreen::publish_pixels(const std::uint32_t*, std::uint32_t, std::uint32_t) {}
+bool XrScreen::eye_views(StereoEye*) const { return false; }
+void XrScreen::publish_stereo(VkImage, VkImage, std::uint32_t, std::uint32_t) {}
+void XrScreen::rumble(float, unsigned) {}
+std::string XrScreen::runtime_name() const { return {}; }
+bool XrScreen::exit_requested() const noexcept { return false; }
+
+}  // namespace dream::render::vk
+
+#else
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+#include "dream/render/input.h"
+#include "dream/render/vk/context.h"
+#include "dream/render/vk/present.h"
+#include "dream/render/vk/resources.h"
+#include "dream/render/vk/window.h"
+
+#define XR_USE_GRAPHICS_API_VULKAN
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+namespace dream::render::vk {
+
+namespace {
+
+constexpr int kSlots = 3;
+
+std::vector<std::string> split_spaces(const std::string& s) {
+    std::vector<std::string> out;
+    std::istringstream in(s);
+    std::string w;
+    while (in >> w) out.push_back(w);
+    return out;
+}
+
+VkFormat unorm_twin(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+    default: return f;
+    }
+}
+
+void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
+                   VkAccessFlags src_access, VkAccessFlags dst_access,
+                   VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+// Rotates (0, 0, -1) by `q`: where a pose is looking.
+XrVector3f forward_of(const XrQuaternionf& q) {
+    // v' = v + 2w(q x v) + 2 q x (q x v), with v = (0, 0, -1).
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+    return {-2.0f * (x * z + w * y), -2.0f * (y * z - w * x), -(1.0f - 2.0f * (x * x + y * y))};
+}
+
+}  // namespace
+
+struct XrScreen::Impl {
+    XrInstance instance = XR_NULL_HANDLE;
+    XrSystemId system = XR_NULL_SYSTEM_ID;
+    XrSession session = XR_NULL_HANDLE;
+    XrSpace local = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageVulkanKHR> sc_images;
+    XrEnvironmentBlendMode blend = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    std::string runtime;
+    bool has_pico_profile = false;
+
+    PFN_xrGetVulkanInstanceExtensionsKHR get_instance_exts = nullptr;
+    PFN_xrGetVulkanDeviceExtensionsKHR get_device_exts = nullptr;
+    PFN_xrGetVulkanGraphicsDeviceKHR get_device = nullptr;
+    PFN_xrGetVulkanGraphicsRequirementsKHR get_requirements = nullptr;
+
+    // Controllers.
+    XrActionSet set = XR_NULL_HANDLE;
+    XrAction stick_l = XR_NULL_HANDLE, stick_r = XR_NULL_HANDLE;
+    XrAction trig_l = XR_NULL_HANDLE, trig_r = XR_NULL_HANDLE;
+    XrAction btn_a = XR_NULL_HANDLE, btn_b = XR_NULL_HANDLE, btn_x = XR_NULL_HANDLE,
+             btn_y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE, click_l = XR_NULL_HANDLE,
+             click_r = XR_NULL_HANDLE;
+    XrAction haptic = XR_NULL_HANDLE;  // both hands
+    std::mutex rumble_mutex;
+    bool rumble_new = false;
+    float rumble_strength = 0.0f;
+    unsigned rumble_ms = 0;
+
+    Context* ctx = nullptr;
+    std::uint32_t width = 0, height = 0;  // one eye; the images hold two, side by side
+    VkFormat mail_format = VK_FORMAT_R8G8B8A8_UNORM;
+
+    // The mailbox: the game thread writes a slot that is neither the latest nor being read, then
+    // makes it the latest; the frame thread copies the latest into the swapchain.
+    struct Slot {
+        AttachmentImage image;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        HostBuffer staging;       // publish_pixels
+        AttachmentImage upload;   // publish_pixels: the host frame at its own size
+        std::uint32_t up_w = 0, up_h = 0;
+        bool stereo = false;      // left and right halves hold an eye each; else only the left
+    } slots[kSlots];
+    std::mutex mail_mutex;
+    int latest = -1, reading = -1;
+    std::uint64_t seq = 0;
+    float aspect = 4.0f / 3.0f;
+    VkCommandPool game_pool = VK_NULL_HANDLE;
+
+    // The frame thread's own.
+    VkCommandPool xr_pool = VK_NULL_HANDLE;
+    VkCommandBuffer xr_cmd = VK_NULL_HANDLE;
+    VkFence xr_fence = VK_NULL_HANDLE;
+    std::thread thread;
+    std::atomic<bool> quit{false};
+    std::atomic<bool> exit_requested{false};
+    bool running = false;   // session begun
+    bool released_once = false;
+    std::uint64_t copied_seq = 0;
+    bool centred = false;
+    XrPosef screen_pose{{0, 0, 0, 1}, {0, 0, -2.5f}};
+    bool recentre_was = false;
+
+    float* distance = nullptr;
+    float* screen_width = nullptr;
+    float* depth = nullptr;
+
+    // Where the eyes are, for the game thread to draw from (eye_views()).
+    mutable std::mutex eye_mutex;
+    StereoEye eyes[2];
+    bool eyes_valid = false;
+    bool shown_stereo = false;  // frame thread: what the released swapchain image holds
+
+    bool check(XrResult r, const char* what, std::string& error) {
+        if (XR_SUCCEEDED(r))
+            return true;
+        char buf[XR_MAX_RESULT_STRING_SIZE] = "?";
+        if (instance)
+            xrResultToString(instance, r, buf);
+        error = std::string(what) + " failed: " + buf;
+        return false;
+    }
+
+    XrAction make_action(const char* name, const char* label, XrActionType type) {
+        XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = type;
+        std::snprintf(ai.actionName, sizeof ai.actionName, "%s", name);
+        std::snprintf(ai.localizedActionName, sizeof ai.localizedActionName, "%s", label);
+        XrAction a = XR_NULL_HANDLE;
+        xrCreateAction(set, &ai, &a);
+        return a;
+    }
+
+    XrPath path(const char* s) {
+        XrPath p = XR_NULL_PATH;
+        xrStringToPath(instance, s, &p);
+        return p;
+    }
+
+    void suggest(const char* profile,
+                 const std::vector<std::pair<XrAction, const char*>>& bindings) {
+        std::vector<XrActionSuggestedBinding> b;
+        for (const auto& [a, p] : bindings) b.push_back({a, path(p)});
+        XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        sb.interactionProfile = path(profile);
+        sb.countSuggestedBindings = static_cast<std::uint32_t>(b.size());
+        sb.suggestedBindings = b.data();
+        const XrResult r = xrSuggestInteractionProfileBindings(instance, &sb);
+        if (XR_FAILED(r))
+            std::printf("xr: bindings for %s refused (%d)\n", profile, static_cast<int>(r));
+    }
+
+    bool make_actions(std::string& error) {
+        XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+        std::snprintf(si.actionSetName, sizeof si.actionSetName, "gameplay");
+        std::snprintf(si.localizedActionSetName, sizeof si.localizedActionSetName, "Gameplay");
+        if (!check(xrCreateActionSet(instance, &si, &set), "xrCreateActionSet", error))
+            return false;
+        stick_l = make_action("stick_left", "Stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
+        stick_r = make_action("stick_right", "Screen size and distance", XR_ACTION_TYPE_VECTOR2F_INPUT);
+        trig_l = make_action("trigger_left", "L trigger", XR_ACTION_TYPE_FLOAT_INPUT);
+        trig_r = make_action("trigger_right", "R trigger", XR_ACTION_TYPE_FLOAT_INPUT);
+        btn_a = make_action("button_a", "A", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        btn_b = make_action("button_b", "B", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        btn_x = make_action("button_x", "X", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        btn_y = make_action("button_y", "Y", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        menu = make_action("start", "Start", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        click_l = make_action("start_alt", "Start (stick click)", XR_ACTION_TYPE_BOOLEAN_INPUT);
+        click_r = make_action("recentre", "Recentre screen", XR_ACTION_TYPE_BOOLEAN_INPUT);
+
+        haptic = make_action("rumble", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT);
+
+        const std::vector<std::pair<XrAction, const char*>> touch = {
+            {haptic, "/user/hand/left/output/haptic"},
+            {haptic, "/user/hand/right/output/haptic"},
+            {stick_l, "/user/hand/left/input/thumbstick"},
+            {stick_r, "/user/hand/right/input/thumbstick"},
+            {trig_l, "/user/hand/left/input/trigger/value"},
+            {trig_r, "/user/hand/right/input/trigger/value"},
+            {btn_a, "/user/hand/right/input/a/click"},
+            {btn_b, "/user/hand/right/input/b/click"},
+            {btn_x, "/user/hand/left/input/x/click"},
+            {btn_y, "/user/hand/left/input/y/click"},
+            {menu, "/user/hand/left/input/menu/click"},
+            {click_l, "/user/hand/left/input/thumbstick/click"},
+            {click_r, "/user/hand/right/input/thumbstick/click"},
+        };
+        // Quest controllers, and what Virtual Desktop and most runtimes present Pico ones as.
+        suggest("/interaction_profiles/oculus/touch_controller", touch);
+        // Pico's own profile, where the runtime offers it.
+        if (has_pico_profile)
+            suggest("/interaction_profiles/bytedance/pico4_controller", touch);
+        // Anything else: at least Start and a button.
+        suggest("/interaction_profiles/khr/simple_controller",
+                {{btn_a, "/user/hand/right/input/select/click"},
+                 {btn_b, "/user/hand/left/input/select/click"},
+                 {menu, "/user/hand/left/input/menu/click"},
+                 {haptic, "/user/hand/left/output/haptic"},
+                 {haptic, "/user/hand/right/output/haptic"}});
+
+        XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+        at.countActionSets = 1;
+        at.actionSets = &set;
+        return check(xrAttachSessionActionSets(session, &at), "xrAttachSessionActionSets", error);
+    }
+
+    bool get_bool(XrAction a) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = a;
+        XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+        return XR_SUCCEEDED(xrGetActionStateBoolean(session, &gi, &st)) && st.isActive &&
+               st.currentState;
+    }
+    float get_float(XrAction a) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = a;
+        XrActionStateFloat st{XR_TYPE_ACTION_STATE_FLOAT};
+        return (XR_SUCCEEDED(xrGetActionStateFloat(session, &gi, &st)) && st.isActive)
+                   ? st.currentState
+                   : 0.0f;
+    }
+    XrVector2f get_vec(XrAction a) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = a;
+        XrActionStateVector2f st{XR_TYPE_ACTION_STATE_VECTOR2F};
+        if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &gi, &st)) && st.isActive)
+            return st.currentState;
+        return {0.0f, 0.0f};
+    }
+
+    void clear_pad() {
+        ExternalPad& pad = external_pad(0);
+        for (auto& v : pad.value) v.store(0.0f, std::memory_order_relaxed);
+    }
+
+    // The game's vibration -> controllers. Runs once per headset frame while focused.
+    void send_rumble() {
+        float strength;
+        unsigned ms;
+        {
+            std::lock_guard<std::mutex> lock(rumble_mutex);
+            if (!rumble_new)
+                return;
+            rumble_new = false;
+            strength = rumble_strength;
+            ms = rumble_ms;
+        }
+        XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+        hi.action = haptic;
+        if (strength <= 0.0f || ms == 0) {
+            xrStopHapticFeedback(session, &hi);
+            return;
+        }
+        XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+        // These motors barely answer below a third of their range.
+        v.amplitude = 0.35f + 0.65f * std::min(strength, 1.0f);
+        v.duration = static_cast<XrDuration>(ms) * 1'000'000;
+        v.frequency = XR_FREQUENCY_UNSPECIFIED;
+        const XrResult r = xrApplyHapticFeedback(
+            session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&v));
+        if (!rumble_reported) {
+            rumble_reported = true;
+            std::printf("xr: vibration %s (%d)\n", XR_SUCCEEDED(r) ? "sent" : "refused",
+                        static_cast<int>(r));
+        }
+    }
+    bool rumble_reported = false;
+
+    // Controllers -> pad. Runs once per headset frame while the session has focus.
+    void read_controls(float dt) {
+        XrActiveActionSet active{set, XR_NULL_PATH};
+        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+        sync.countActiveActionSets = 1;
+        sync.activeActionSets = &active;
+        if (XR_FAILED(xrSyncActions(session, &sync)))
+            return;
+        using dream::render::PadControl;
+        ExternalPad& pad = external_pad(0);
+        auto put = [&](PadControl c, float v) {
+            pad.value[static_cast<unsigned>(c)].store(std::clamp(v, 0.0f, 1.0f),
+                                                       std::memory_order_relaxed);
+        };
+        const XrVector2f s = get_vec(stick_l);
+        constexpr float kDead = 0.15f;
+        auto shape = [&](float v) { return v > kDead ? (v - kDead) / (1.0f - kDead) : 0.0f; };
+        put(PadControl::StickRight, shape(s.x));
+        put(PadControl::StickLeft, shape(-s.x));
+        put(PadControl::StickUp, shape(s.y));
+        put(PadControl::StickDown, shape(-s.y));
+        put(PadControl::Right, s.x > 0.5f ? 1.0f : 0.0f);
+        put(PadControl::Left, s.x < -0.5f ? 1.0f : 0.0f);
+        put(PadControl::Up, s.y > 0.5f ? 1.0f : 0.0f);
+        put(PadControl::Down, s.y < -0.5f ? 1.0f : 0.0f);
+        put(PadControl::A, get_bool(btn_a) ? 1.0f : 0.0f);
+        put(PadControl::B, get_bool(btn_b) ? 1.0f : 0.0f);
+        put(PadControl::X, get_bool(btn_x) ? 1.0f : 0.0f);
+        put(PadControl::Y, get_bool(btn_y) ? 1.0f : 0.0f);
+        put(PadControl::Start, (get_bool(menu) || get_bool(click_l)) ? 1.0f : 0.0f);
+        put(PadControl::LeftTrigger, get_float(trig_l));
+        put(PadControl::RightTrigger, get_float(trig_r));
+
+        // The right hand moves the screen.
+        const XrVector2f r = get_vec(stick_r);
+        if (std::fabs(r.y) > 0.3f)
+            *screen_width = std::clamp(*screen_width * (1.0f + r.y * dt), 0.5f, 12.0f);
+        if (std::fabs(r.x) > 0.3f)
+            *distance = std::clamp(*distance + r.x * dt * 1.5f, 0.6f, 10.0f);
+        const bool rc = get_bool(click_r);
+        if (rc && !recentre_was)
+            centred = false;
+        recentre_was = rc;
+    }
+
+    // The screen straight ahead of the head, level, at `distance`.
+    void recentre(XrTime time) {
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        if (XR_FAILED(xrLocateSpace(view, local, time, &loc)))
+            return;
+        const XrSpaceLocationFlags need =
+            XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        if ((loc.locationFlags & need) != need)
+            return;
+        const XrVector3f f = forward_of(loc.pose.orientation);
+        const float yaw = std::atan2(-f.x, -f.z);
+        head_pos = loc.pose.position;
+        yaw_ = yaw;
+        centred = true;
+    }
+    XrVector3f head_pos{0, 0, 0};
+    float yaw_ = 0.0f;
+
+    void place_screen() {
+        const float fx = -std::sin(yaw_), fz = -std::cos(yaw_);
+        screen_pose.orientation = {0.0f, std::sin(yaw_ * 0.5f), 0.0f, std::cos(yaw_ * 0.5f)};
+        screen_pose.position = {head_pos.x + fx * *distance, head_pos.y, head_pos.z + fz * *distance};
+    }
+
+    // Locates the eyes and expresses them in the window's own terms. The picture drawn from them
+    // is on the display about one game frame and a bit after this headset frame, so that is the
+    // moment asked for.
+    void locate_eyes(XrTime display_time) {
+        XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+        li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        li.displayTime = display_time + 22'000'000;
+        li.space = local;
+        XrViewState vs{XR_TYPE_VIEW_STATE};
+        XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+        std::uint32_t n = 0;
+        if (XR_FAILED(xrLocateViews(session, &li, &vs, 2, &n, views)) || n != 2)
+            return;
+        const XrViewStateFlags need =
+            XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+        if ((vs.viewStateFlags & need) != need)
+            return;
+        float a;
+        {
+            std::lock_guard<std::mutex> lock(mail_mutex);
+            a = aspect;
+        }
+        const float half_w = *screen_width * 0.5f, half_h = half_w / a;
+        const float c = std::cos(yaw_), s = std::sin(yaw_);
+        const float strength = std::clamp(*depth, 0.0f, 3.0f);
+        StereoEye out[2];
+        for (int i = 0; i < 2; ++i) {
+            const XrVector3f& p = views[i].pose.position;
+            const float dx = p.x - screen_pose.position.x, dy = p.y - screen_pose.position.y,
+                        dz = p.z - screen_pose.position.z;
+            // The window's right is (cos, 0, -sin) of its yaw, and it faces (sin, 0, cos).
+            const float right = dx * c - dz * s, back = dx * s + dz * c;
+            out[i].x = strength * right / half_w;
+            out[i].y = -strength * dy / half_h;
+            // Never through the glass.
+            out[i].r = std::max(0.2f, 1.0f + strength * (back / *distance - 1.0f));
+        }
+        std::lock_guard<std::mutex> lock(eye_mutex);
+        eyes[0] = out[0];
+        eyes[1] = out[1];
+        eyes_valid = true;
+    }
+
+    // Copies the latest published frame into a swapchain image. Frame thread.
+    bool copy_latest() {
+        int s;
+        bool stereo;
+        {
+            std::lock_guard<std::mutex> lock(mail_mutex);
+            if (latest < 0 || seq == copied_seq)
+                return released_once;  // nothing new: the last released image stays up
+            s = latest;
+            reading = s;
+            copied_seq = seq;
+            stereo = slots[s].stereo;
+        }
+        VkDevice dev = ctx->device();
+        vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, 1'000'000'000ull);
+
+        std::uint32_t index = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrResult r;
+        {
+            std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
+            r = xrAcquireSwapchainImage(swapchain, &ai, &index);
+        }
+        bool ok = XR_SUCCEEDED(r);
+        if (ok) {
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wi.timeout = 100'000'000;  // 100 ms
+            ok = XR_SUCCEEDED(xrWaitSwapchainImage(swapchain, &wi));
+        }
+        if (ok) {
+            VkImage dst = sc_images[index].image;
+            vkResetCommandBuffer(xr_cmd, 0);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(xr_cmd, &bi);
+            image_barrier(xr_cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy region{};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {stereo ? width * 2 : width, height, 1};
+            vkCmdCopyImage(xr_cmd, slots[s].image.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            // Colour swapchain images go back to the runtime as colour attachments.
+            image_barrier(xr_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            vkEndCommandBuffer(xr_cmd);
+            vkResetFences(dev, 1, &xr_fence);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &xr_cmd;
+            {
+                std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
+                vkQueueSubmit(ctx->aux_queue(), 1, &si, xr_fence);
+            }
+            vkWaitForFences(dev, 1, &xr_fence, VK_TRUE, 1'000'000'000ull);
+        }
+        if (XR_SUCCEEDED(r)) {
+            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
+            if (XR_SUCCEEDED(xrReleaseSwapchainImage(swapchain, &ri)) && ok) {
+                released_once = true;
+                shown_stereo = stereo;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mail_mutex);
+            reading = -1;
+        }
+        return released_once;
+    }
+
+    void handle_events() {
+        XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
+        while (xrPollEvent(instance, &ev) == XR_SUCCESS) {
+            if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+                const auto& sc = reinterpret_cast<const XrEventDataSessionStateChanged&>(ev);
+                switch (sc.state) {
+                case XR_SESSION_STATE_READY: {
+                    XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+                    bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                    if (XR_SUCCEEDED(xrBeginSession(session, &bi))) {
+                        running = true;
+                        std::printf("xr: session running\n");
+                    }
+                    break;
+                }
+                case XR_SESSION_STATE_STOPPING:
+                    xrEndSession(session);
+                    running = false;
+                    clear_pad();
+                    break;
+                case XR_SESSION_STATE_VISIBLE:
+                    clear_pad();
+                    break;
+                case XR_SESSION_STATE_EXITING:
+                case XR_SESSION_STATE_LOSS_PENDING:
+                    running = false;
+                    exit_requested = true;
+                    quit = true;
+                    clear_pad();
+                    std::printf("xr: the headset ended the session\n");
+                    break;
+                default: break;
+                }
+                focused = sc.state == XR_SESSION_STATE_FOCUSED;
+            } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+                exit_requested = true;
+                quit = true;
+            }
+            ev = {XR_TYPE_EVENT_DATA_BUFFER};
+        }
+    }
+    bool focused = false;
+
+    void loop() {
+        auto last = std::chrono::steady_clock::now();
+        while (!quit) {
+            handle_events();
+            if (quit)
+                break;
+            if (!running) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
+            XrFrameState fs{XR_TYPE_FRAME_STATE};
+            if (XR_FAILED(xrWaitFrame(session, &wi, &fs))) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
+            {
+                std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
+                xrBeginFrame(session, &bi);
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const float dt = std::chrono::duration<float>(now - last).count();
+            last = now;
+            if (focused) {
+                read_controls(std::min(dt, 0.1f));
+                send_rumble();
+            }
+            if (!centred)
+                recentre(fs.predictedDisplayTime);
+
+            if (centred) {
+                place_screen();
+                locate_eyes(fs.predictedDisplayTime);
+            }
+
+            XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD},
+                                               {XR_TYPE_COMPOSITION_LAYER_QUAD}};
+            const XrCompositionLayerBaseHeader* layers[2] = {};
+            std::uint32_t layer_count = 0;
+            if (fs.shouldRender && copy_latest() && centred) {
+                float a;
+                {
+                    std::lock_guard<std::mutex> lock(mail_mutex);
+                    a = aspect;
+                }
+                layer_count = shown_stereo ? 2 : 1;
+                for (std::uint32_t i = 0; i < layer_count; ++i) {
+                    XrCompositionLayerQuad& quad = quads[i];
+                    quad.space = local;
+                    quad.eyeVisibility = !shown_stereo ? XR_EYE_VISIBILITY_BOTH
+                                         : i == 0      ? XR_EYE_VISIBILITY_LEFT
+                                                       : XR_EYE_VISIBILITY_RIGHT;
+                    quad.subImage.swapchain = swapchain;
+                    quad.subImage.imageRect = {{static_cast<std::int32_t>(i * width), 0},
+                                               {static_cast<std::int32_t>(width),
+                                                static_cast<std::int32_t>(height)}};
+                    quad.pose = screen_pose;
+                    quad.size = {*screen_width, *screen_width / a};
+                    layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+                }
+            }
+            XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+            ei.displayTime = fs.predictedDisplayTime;
+            ei.environmentBlendMode = blend;
+            ei.layerCount = layer_count;
+            ei.layers = layers;
+            std::lock_guard<std::mutex> lock(ctx->aux_queue_mutex());
+            xrEndFrame(session, &ei);
+        }
+        clear_pad();
+    }
+
+    // Game thread: picks a slot to write, waits for its last use, opens its command buffer.
+    int begin_publish() {
+        int s = -1;
+        {
+            std::lock_guard<std::mutex> lock(mail_mutex);
+            for (int i = 0; i < kSlots; ++i)
+                if (i != latest && i != reading) {
+                    s = i;
+                    break;
+                }
+        }
+        if (s < 0)
+            return -1;
+        VkDevice dev = ctx->device();
+        vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, 1'000'000'000ull);
+        vkResetFences(dev, 1, &slots[s].fence);
+        vkResetCommandBuffer(slots[s].cmd, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(slots[s].cmd, &bi);
+        return s;
+    }
+
+    // Gives up on slot `s` after begin_publish(), still signalling its fence.
+    void abort_publish(int s) {
+        vkEndCommandBuffer(slots[s].cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &slots[s].cmd;
+        locked_submit(*ctx, 1, &si, slots[s].fence);
+    }
+
+    // Blits `src` (TRANSFER_SRC_OPTIMAL) into slot `s` and submits. With `right`, one eye each.
+    void end_publish(int s, VkImage src, VkImage right, std::uint32_t w, std::uint32_t h,
+                     const std::function<void(VkCommandBuffer)>& after_blit) {
+        VkCommandBuffer cmd = slots[s].cmd;
+        VkImage dst = slots[s].image.image();
+        image_barrier(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {static_cast<std::int32_t>(w), static_cast<std::int32_t>(h), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[1] = {static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 1};
+        vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        if (right) {
+            blit.dstOffsets[0].x = static_cast<std::int32_t>(width);
+            blit.dstOffsets[1].x = static_cast<std::int32_t>(width * 2);
+            vkCmdBlitImage(cmd, right, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        }
+        image_barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        if (after_blit)
+            after_blit(cmd);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        locked_submit(*ctx, 1, &si, slots[s].fence);
+        // The picture's shape in the headset: its own, or the display aspect a widescreen mode
+        // asks for.
+        const float da = present_options().display_aspect;
+        std::lock_guard<std::mutex> lock(mail_mutex);
+        aspect = da > 0.0f ? da : (h ? static_cast<float>(w) / static_cast<float>(h) : 4.0f / 3.0f);
+        slots[s].stereo = right != VK_NULL_HANDLE;
+        latest = s;
+        ++seq;
+    }
+
+    void destroy() {
+        quit = true;
+        if (thread.joinable())
+            thread.join();
+        if (ctx && ctx->device()) {
+            ctx->wait_idle();
+            VkDevice dev = ctx->device();
+            for (auto& sl : slots) {
+                sl.image.destroy();
+                sl.upload.destroy();
+                sl.staging.destroy();
+                if (sl.fence)
+                    vkDestroyFence(dev, sl.fence, nullptr);
+                sl.fence = VK_NULL_HANDLE;
+            }
+            if (xr_fence)
+                vkDestroyFence(dev, xr_fence, nullptr);
+            if (game_pool)
+                vkDestroyCommandPool(dev, game_pool, nullptr);
+            if (xr_pool)
+                vkDestroyCommandPool(dev, xr_pool, nullptr);
+            xr_fence = VK_NULL_HANDLE;
+            game_pool = xr_pool = VK_NULL_HANDLE;
+        }
+        if (swapchain)
+            xrDestroySwapchain(swapchain);
+        if (local)
+            xrDestroySpace(local);
+        if (view)
+            xrDestroySpace(view);
+        if (set)
+            xrDestroyActionSet(set);
+        if (session) {
+            if (running)
+                xrEndSession(session);
+            xrDestroySession(session);
+        }
+        if (instance)
+            xrDestroyInstance(instance);
+        swapchain = XR_NULL_HANDLE;
+        local = view = XR_NULL_HANDLE;
+        set = XR_NULL_HANDLE;
+        session = XR_NULL_HANDLE;
+        instance = XR_NULL_HANDLE;
+        running = false;
+        ctx = nullptr;
+    }
+};
+
+XrScreen::XrScreen() : m(std::make_unique<Impl>()) {}
+XrScreen::~XrScreen() { stop(); }
+bool XrScreen::compiled() noexcept { return true; }
+
+bool XrScreen::init(std::string& error) {
+    std::uint32_t count = 0;
+    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &count, nullptr))) {
+        error = "no OpenXR runtime installed (set one active: Virtual Desktop, SteamVR, Meta...)";
+        return false;
+    }
+    std::vector<XrExtensionProperties> props(count, {XR_TYPE_EXTENSION_PROPERTIES});
+    xrEnumerateInstanceExtensionProperties(nullptr, count, &count, props.data());
+    bool vulkan = false;
+    for (const auto& p : props) {
+        if (!std::strcmp(p.extensionName, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME))
+            vulkan = true;
+        if (!std::strcmp(p.extensionName, "XR_BD_controller_interaction"))
+            m->has_pico_profile = true;
+    }
+    if (!vulkan) {
+        error = "the OpenXR runtime does not support Vulkan (XR_KHR_vulkan_enable)";
+        return false;
+    }
+    std::vector<const char*> exts{XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    if (m->has_pico_profile)
+        exts.push_back("XR_BD_controller_interaction");
+
+    XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
+    std::snprintf(ci.applicationInfo.applicationName, sizeof ci.applicationInfo.applicationName,
+                  "dreamcomp");
+    ci.applicationInfo.applicationVersion = 1;
+    std::snprintf(ci.applicationInfo.engineName, sizeof ci.applicationInfo.engineName,
+                  "dream-recomp");
+    ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+    ci.enabledExtensionCount = static_cast<std::uint32_t>(exts.size());
+    ci.enabledExtensionNames = exts.data();
+    if (!m->check(xrCreateInstance(&ci, &m->instance), "xrCreateInstance", error))
+        return false;
+
+    XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
+    if (XR_SUCCEEDED(xrGetInstanceProperties(m->instance, &ip))) {
+        char v[64];
+        std::snprintf(v, sizeof v, " %u.%u.%u", XR_VERSION_MAJOR(ip.runtimeVersion),
+                      XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
+        m->runtime = std::string(ip.runtimeName) + v;
+    }
+
+    XrSystemGetInfo sg{XR_TYPE_SYSTEM_GET_INFO};
+    sg.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    const XrResult sr = xrGetSystem(m->instance, &sg, &m->system);
+    if (XR_FAILED(sr)) {
+        error = sr == XR_ERROR_FORM_FACTOR_UNAVAILABLE
+                    ? "no headset connected to " + m->runtime
+                    : (m->check(sr, "xrGetSystem", error), error);
+        m->destroy();
+        return false;
+    }
+
+    auto proc = [&](const char* name, PFN_xrVoidFunction* out) {
+        return XR_SUCCEEDED(xrGetInstanceProcAddr(m->instance, name, out)) && *out;
+    };
+    if (!proc("xrGetVulkanInstanceExtensionsKHR",
+              reinterpret_cast<PFN_xrVoidFunction*>(&m->get_instance_exts)) ||
+        !proc("xrGetVulkanDeviceExtensionsKHR",
+              reinterpret_cast<PFN_xrVoidFunction*>(&m->get_device_exts)) ||
+        !proc("xrGetVulkanGraphicsDeviceKHR",
+              reinterpret_cast<PFN_xrVoidFunction*>(&m->get_device)) ||
+        !proc("xrGetVulkanGraphicsRequirementsKHR",
+              reinterpret_cast<PFN_xrVoidFunction*>(&m->get_requirements))) {
+        error = "the runtime lacks the XR_KHR_vulkan_enable functions";
+        m->destroy();
+        return false;
+    }
+    XrGraphicsRequirementsVulkanKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
+    if (!m->check(m->get_requirements(m->instance, m->system, &req),
+                  "xrGetVulkanGraphicsRequirementsKHR", error)) {
+        m->destroy();
+        return false;
+    }
+
+    auto read_list = [&](auto fn) {
+        std::uint32_t n = 0;
+        fn(m->instance, m->system, 0, &n, nullptr);
+        std::string s(n, '\0');
+        if (n)
+            fn(m->instance, m->system, n, &n, s.data());
+        if (!s.empty() && s.back() == '\0')
+            s.pop_back();
+        return split_spaces(s);
+    };
+    ContextHooks& hooks = context_hooks();
+    hooks.instance_extensions = read_list(m->get_instance_exts);
+    hooks.device_extensions = read_list(m->get_device_exts);
+    hooks.second_queue = true;
+    Impl* impl = m.get();
+    hooks.physical_device = [impl](VkInstance vk) -> VkPhysicalDevice {
+        VkPhysicalDevice d = VK_NULL_HANDLE;
+        if (impl->instance && impl->get_device)
+            impl->get_device(impl->instance, impl->system, vk, &d);
+        return d;
+    };
+    std::printf("xr: %s, headset found\n", m->runtime.c_str());
+    return true;
+}
+
+bool XrScreen::start(Context& ctx, std::uint32_t width, std::uint32_t height,
+                     std::string& error) {
+    Impl& x = *m;
+    if (!x.instance) {
+        error = "init() did not succeed";
+        return false;
+    }
+    x.ctx = &ctx;
+    // Two eyes side by side must fit an image; a larger render is scaled down into it.
+    if (width > 4096) {
+        height = static_cast<std::uint32_t>(static_cast<std::uint64_t>(height) * 4096 / width);
+        width = 4096;
+    }
+    x.width = width;
+    x.height = height;
+    x.depth = &depth;
+    x.distance = &distance;
+    x.screen_width = &screen_width;
+
+    XrGraphicsBindingVulkanKHR gb{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR};
+    gb.instance = ctx.instance();
+    gb.physicalDevice = ctx.physical_device();
+    gb.device = ctx.device();
+    gb.queueFamilyIndex = ctx.queue_family();
+    gb.queueIndex = ctx.aux_queue_index();
+    XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
+    sci.next = &gb;
+    sci.systemId = x.system;
+    if (!x.check(xrCreateSession(x.instance, &sci, &x.session), "xrCreateSession", error))
+        return false;
+
+    XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    rs.poseInReferenceSpace.orientation.w = 1.0f;
+    rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    if (!x.check(xrCreateReferenceSpace(x.session, &rs, &x.local), "local space", error))
+        return false;
+    rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    if (!x.check(xrCreateReferenceSpace(x.session, &rs, &x.view), "view space", error))
+        return false;
+
+    std::uint32_t nb = 0;
+    xrEnumerateEnvironmentBlendModes(x.instance, x.system,
+                                     XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &nb, nullptr);
+    std::vector<XrEnvironmentBlendMode> modes(nb);
+    if (nb)
+        xrEnumerateEnvironmentBlendModes(x.instance, x.system,
+                                         XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, nb, &nb,
+                                         modes.data());
+    if (!modes.empty())
+        x.blend = modes[0];
+
+    // An sRGB swapchain, so the compositor reads the game's (gamma-encoded) bytes as what they
+    // are; the copy into it is bit-exact from a UNORM image with the same channel order.
+    std::uint32_t nf = 0;
+    xrEnumerateSwapchainFormats(x.session, 0, &nf, nullptr);
+    std::vector<std::int64_t> formats(nf);
+    xrEnumerateSwapchainFormats(x.session, nf, &nf, formats.data());
+    VkFormat chosen = VK_FORMAT_UNDEFINED;
+    for (VkFormat want : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB,
+                          VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM}) {
+        if (std::find(formats.begin(), formats.end(), static_cast<std::int64_t>(want)) !=
+            formats.end()) {
+            chosen = want;
+            break;
+        }
+    }
+    if (chosen == VK_FORMAT_UNDEFINED) {
+        error = "the runtime offers no 8-bit RGBA swapchain format";
+        return false;
+    }
+    x.mail_format = unorm_twin(chosen);
+
+    XrSwapchainCreateInfo sw{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    sw.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    sw.format = chosen;
+    sw.sampleCount = 1;
+    sw.width = width * 2;
+    sw.height = height;
+    sw.faceCount = 1;
+    sw.arraySize = 1;
+    sw.mipCount = 1;
+    if (!x.check(xrCreateSwapchain(x.session, &sw, &x.swapchain), "xrCreateSwapchain", error))
+        return false;
+    std::uint32_t ni = 0;
+    xrEnumerateSwapchainImages(x.swapchain, 0, &ni, nullptr);
+    x.sc_images.assign(ni, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+    xrEnumerateSwapchainImages(
+        x.swapchain, ni, &ni,
+        reinterpret_cast<XrSwapchainImageBaseHeader*>(x.sc_images.data()));
+
+    // Vulkan side: the mailbox, and a command pool for each thread.
+    VkDevice dev = ctx.device();
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = ctx.queue_family();
+    vkCreateCommandPool(dev, &pci, nullptr, &x.game_pool);
+    vkCreateCommandPool(dev, &pci, nullptr, &x.xr_pool);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    for (auto& sl : x.slots) {
+        if (!sl.image.create(ctx, x.mail_format, {width * 2, height},
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT)) {
+            error = "cannot create the headset's frame images";
+            return false;
+        }
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = x.game_pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(dev, &cai, &sl.cmd);
+        vkCreateFence(dev, &fci, nullptr, &sl.fence);
+    }
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = x.xr_pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(dev, &cai, &x.xr_cmd);
+    vkCreateFence(dev, &fci, nullptr, &x.xr_fence);
+
+    if (!x.make_actions(error))
+        return false;
+
+    std::printf("xr: screen %ux%u, %s queue, blend mode %d\n", width, height,
+                ctx.aux_queue_index() ? "own" : "shared", static_cast<int>(x.blend));
+    x.quit = false;
+    x.thread = std::thread([&x] { x.loop(); });
+    return true;
+}
+
+void XrScreen::stop() {
+    if (m)
+        m->destroy();
+}
+
+void XrScreen::publish_image(VkImage image, VkImageLayout layout, std::uint32_t w,
+                             std::uint32_t h) {
+    Impl& x = *m;
+    if (!x.ctx || !x.session || !image)
+        return;
+    const int s = x.begin_publish();
+    if (s < 0)
+        return;
+    VkCommandBuffer cmd = x.slots[s].cmd;
+    const bool sampled = layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    // After the render pass that drew it.
+    image_barrier(cmd, image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    x.end_publish(s, image, VK_NULL_HANDLE, w, h, [&](VkCommandBuffer c) {
+        // Back as it was, and nothing submitted later (the next render, the window's draw)
+        // starts before the blit has read it.
+        image_barrier(c, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      0,
+                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_TRANSFER_READ_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    });
+}
+
+bool XrScreen::eye_views(StereoEye out[2]) const {
+    std::lock_guard<std::mutex> lock(m->eye_mutex);
+    if (!m->eyes_valid)
+        return false;
+    out[0] = m->eyes[0];
+    out[1] = m->eyes[1];
+    return true;
+}
+
+void XrScreen::rumble(float strength, unsigned ms) {
+    std::lock_guard<std::mutex> lock(m->rumble_mutex);
+    m->rumble_strength = strength;
+    m->rumble_ms = ms;
+    m->rumble_new = true;
+}
+
+void XrScreen::publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h) {
+    Impl& x = *m;
+    if (!x.ctx || !x.session || !left || !right)
+        return;
+    const int s = x.begin_publish();
+    if (s < 0)
+        return;
+    for (VkImage image : {left, right})
+        image_barrier(x.slots[s].cmd, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT,
+                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+    x.end_publish(s, left, right, w, h, [&](VkCommandBuffer c) {
+        for (VkImage image : {left, right})
+            image_barrier(c, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    });
+}
+
+void XrScreen::publish_pixels(const std::uint32_t* rgba, std::uint32_t w, std::uint32_t h) {
+    Impl& x = *m;
+    if (!x.ctx || !x.session || !rgba || !w || !h)
+        return;
+    const int s = x.begin_publish();
+    if (s < 0)
+        return;
+    Impl::Slot& sl = x.slots[s];
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+    if (!sl.staging.ensure(*x.ctx, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        x.abort_publish(s);
+        return;
+    }
+    sl.staging.write(rgba, static_cast<std::size_t>(bytes));
+    if (sl.up_w != w || sl.up_h != h) {
+        sl.upload.destroy();
+        if (!sl.upload.create(*x.ctx, VK_FORMAT_R8G8B8A8_UNORM, {w, h},
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              VK_IMAGE_ASPECT_COLOR_BIT)) {
+            sl.up_w = sl.up_h = 0;
+            x.abort_publish(s);
+            return;
+        }
+        sl.up_w = w;
+        sl.up_h = h;
+    }
+    VkCommandBuffer cmd = sl.cmd;
+    image_barrier(cmd, sl.upload.image(), VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {w, h, 1};
+    vkCmdCopyBufferToImage(cmd, sl.staging.handle(), sl.upload.image(),
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    image_barrier(cmd, sl.upload.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    x.end_publish(s, sl.upload.image(), VK_NULL_HANDLE, w, h, {});
+}
+
+std::string XrScreen::runtime_name() const { return m ? m->runtime : std::string(); }
+bool XrScreen::exit_requested() const noexcept { return m && m->exit_requested; }
+
+}  // namespace dream::render::vk
+
+#endif

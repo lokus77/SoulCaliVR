@@ -10,6 +10,7 @@
 
 #include "dream/render/display_list.h"
 #include "dream/render/fog.h"
+#include "dream/render/stereo.h"
 #include "dream/render/vk/context.h"
 #include "dream/render/vk/resources.h"
 #include "dream/render/vk/texture_cache.h"
@@ -37,6 +38,10 @@ struct FrameGeometry {
     bool autosort = true;
     // Fog registers (dreamcomp): colours, density and the 128-entry table.
     FogSettings fog;
+    // Stereo (dreamcomp): draw the frame as seen by `eye` through the screen as a window. The
+    // plan must be the one made for the frame being drawn. Null: the game's own picture.
+    const StereoPlan* stereo = nullptr;
+    StereoEye eye;
 };
 
 class Renderer {
@@ -114,7 +119,7 @@ private:
     std::unordered_map<std::uint32_t, VkPipeline> modvol_pipelines_;
     VkShaderModule mv_vs_ = VK_NULL_HANDLE, mv_fs_ = VK_NULL_HANDLE;
     bool stencil_ = false;
-    static constexpr unsigned kModvolRing = 4;
+    static constexpr unsigned kModvolRing = 8;
     HostBuffer modvol_ring_[kModvolRing];
     unsigned modvol_next_ = 0;
     std::vector<float> modvol_staging_;
@@ -132,7 +137,7 @@ private:
     TextureCache textures_;
     std::unordered_map<std::uint64_t, VkDescriptorSet> frame_sets_;
     VkDescriptorSet fallback_set_ = VK_NULL_HANDLE;
-    static constexpr unsigned kVertexRing = 4;
+    static constexpr unsigned kVertexRing = 8;
     HostBuffer vertex_ring_[kVertexRing];
     unsigned ring_next_ = 0;
     std::vector<float> staging_;  // vertex data in the shader's layout

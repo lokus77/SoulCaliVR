@@ -369,7 +369,7 @@ bool Window::create_targets(std::uint32_t count) {
 void Window::destroy_swapchain() {
     if (!ctx_.device())
         return;
-    vkDeviceWaitIdle(ctx_.device());
+    ctx_.wait_idle();
     for (VkFramebuffer f : framebuffers_) vkDestroyFramebuffer(ctx_.device(), f, nullptr);
     for (VkImageView v : views_) vkDestroyImageView(ctx_.device(), v, nullptr);
     framebuffers_.clear();
@@ -635,6 +635,8 @@ bool Window::poll() {
                 value = 1.0f;
         }
 
+        if (!capturing_ && p < kMaxPlayers)
+            value = std::max(value, external_pad(p).value[i].load(std::memory_order_relaxed));
         const bool was = pad_held_[p][i];
         pad_held_[p][i] = value > 0.0f;
         pad_pressed_[p][i] = pad_held_[p][i] && !was;
@@ -642,6 +644,11 @@ bool Window::poll() {
     }
     }
     return running_;
+}
+
+ExternalPad& external_pad(unsigned player) {
+    static ExternalPad pads[Window::kMaxPlayers];
+    return pads[player < Window::kMaxPlayers ? player : 0];
 }
 
 float Window::refresh_rate() const noexcept {
@@ -807,7 +814,7 @@ bool Window::end_frame(std::uint32_t image_index) {
         si.pNext = dxgi_->submit_chain(image_index);
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
-        vkQueueSubmit(ctx_.queue(), 1, &si, fences_[frame_]);
+        locked_submit(ctx_, 1, &si, fences_[frame_]);
         // In order, at most one frame waiting (Queued) by default; DREAM_DXGI_LATEST=1 for the
         // mailbox-style mode, for comparison.
         static const bool latest = [] {
@@ -832,7 +839,7 @@ bool Window::end_frame(std::uint32_t image_index) {
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &rendered_[image_index % kMaxSwapchainImages];
-    vkQueueSubmit(ctx_.queue(), 1, &si, fences_[frame_]);
+    locked_submit(ctx_, 1, &si, fences_[frame_]);
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -841,7 +848,11 @@ bool Window::end_frame(std::uint32_t image_index) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &image_index;
-    const VkResult r = vkQueuePresentKHR(ctx_.queue(), &pi);
+    VkResult r;
+    {
+        std::lock_guard<std::mutex> lock(ctx_.queue_mutex());
+        r = vkQueuePresentKHR(ctx_.queue(), &pi);
+    }
     last_presented_ = image_index;
     frame_ = (frame_ + 1) % kFramesInFlight;
     return r == VK_SUCCESS;
@@ -851,7 +862,7 @@ bool Window::read_pixels(std::vector<std::uint8_t>& out, std::uint32_t& width,
                          std::uint32_t& height) {
     if (images_.empty())
         return false;
-    vkDeviceWaitIdle(ctx_.device());
+    ctx_.wait_idle();
     width = extent_.width;
     height = extent_.height;
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * 4;
@@ -903,8 +914,11 @@ bool Window::read_pixels(std::vector<std::uint8_t>& out, std::uint32_t& width,
     si.pNext = dxgi_ ? dxgi_->read_chain(last_presented_) : nullptr;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx_.queue(), 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(ctx_.queue());
+    {
+        std::lock_guard<std::mutex> lock(ctx_.queue_mutex());
+        vkQueueSubmit(ctx_.queue(), 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(ctx_.queue());
+    }
 
     // The swapchain format is BGRA; hand back RGB.
     out.resize(static_cast<std::size_t>(width) * height * 3);
@@ -921,7 +935,7 @@ bool Window::read_pixels(std::vector<std::uint8_t>& out, std::uint32_t& width,
 
 void Window::destroy() {
     if (ctx_.device()) {
-        vkDeviceWaitIdle(ctx_.device());
+        ctx_.wait_idle();
         destroy_swapchain();
         dxgi_.reset();
         for (VkFence f : fences_) vkDestroyFence(ctx_.device(), f, nullptr);
@@ -960,6 +974,11 @@ void Window::destroy() {
 // SDL layer rather than beside the binding model: the model stays free of SDL so it can be tested
 // on a runner with no window.
 std::string default_bindings_path() {
+#ifdef _WIN32
+    // Portable on Windows: beside the executable (the pipeline cache follows this folder too).
+    if (const char* base = SDL_GetBasePath())
+        return std::string(base) + "bindings.txt";
+#endif
     char* dir = SDL_GetPrefPath("dream-recomp", "dream-recomp");
     if (!dir)
         return {};

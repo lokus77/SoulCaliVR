@@ -24,6 +24,13 @@ if(WIN32 AND _dc_sdl3 AND NOT SDL3_DIR)
   set(SDL3_DIR ${_dc_sdl3} CACHE PATH "SDL3 config directory")
 endif()
 
+# OpenXR loader (Khronos release zip, .deps/openxr-*): the PCVR mode of the window (vk/xr.h).
+file(GLOB _dc_openxr LIST_DIRECTORIES true "${DREAMCOMP_ROOT}/.deps/openxr-*")
+if(WIN32 AND _dc_openxr AND NOT OpenXR_DIR)
+  list(GET _dc_openxr -1 _dc_openxr)
+  set(OpenXR_DIR ${_dc_openxr} CACHE PATH "OpenXR config directory")
+endif()
+
 add_subdirectory(engine)
 include(cmake/DreamcompPort.cmake)
 

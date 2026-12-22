@@ -27,6 +27,11 @@ bool has_extension(const std::vector<VkExtensionProperties>& all, const char* na
 
 }  // namespace
 
+ContextHooks& context_hooks() {
+    static ContextHooks h;
+    return h;
+}
+
 Context::~Context() {
     destroy();
 }
@@ -43,6 +48,9 @@ bool Context::create(const std::vector<const char*>& surface_extensions, bool wa
     vkEnumerateInstanceExtensionProperties(nullptr, &count, available.data());
 
     std::vector<const char*> extensions = surface_extensions;
+    for (const std::string& e : context_hooks().instance_extensions)
+        if (has_extension(available, e.c_str()))
+            extensions.push_back(e.c_str());
     VkInstanceCreateFlags flags = 0;
     // MoltenVK is a portability driver: a Vulkan loader from 1.3.216 on will not enumerate it
     // unless the application says it accepts portability drivers.
@@ -112,9 +120,17 @@ bool Context::pick_device() {
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(instance_, &count, devices.data());
 
-    // Prefer a device that can do per-pixel transparency, then a discrete one.
+    // Prefer a device that can do per-pixel transparency, then a discrete one. A device another
+    // API insists on (ContextHooks) wins outright.
     int best_score = -1;
+    if (context_hooks().physical_device)
+        if (VkPhysicalDevice d = context_hooks().physical_device(instance_)) {
+            physical_ = d;
+            best_score = 1000;
+        }
     for (VkPhysicalDevice d : devices) {
+        if (best_score >= 1000)
+            break;
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(d, &props);
         VkPhysicalDeviceFeatures features{};
@@ -150,6 +166,9 @@ bool Context::pick_device() {
         has_extension(device_exts, "VK_EXT_fragment_shader_interlock");
 
     std::vector<const char*> enabled{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    for (const std::string& e : context_hooks().device_extensions)
+        if (has_extension(device_exts, e.c_str()) && e != VK_KHR_SWAPCHAIN_EXTENSION_NAME)
+            enabled.push_back(e.c_str());
     // Required by the specification whenever the device is a portability driver (MoltenVK).
     if (has_extension(device_exts, "VK_KHR_portability_subset"))
         enabled.push_back("VK_KHR_portability_subset");
@@ -180,12 +199,13 @@ bool Context::pick_device() {
         return false;
     }
 
-    const float priority = 1.0f;
+    const float priority[2] = {1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci{};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qci.queueFamilyIndex = queue_family_;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &priority;
+    qci.queueCount =
+        (context_hooks().second_queue && families[queue_family_].queueCount >= 2) ? 2u : 1u;
+    qci.pQueuePriorities = priority;
 
     VkPhysicalDeviceFeatures wanted{};
     wanted.fragmentStoresAndAtomics = features.fragmentStoresAndAtomics;
@@ -204,6 +224,8 @@ bool Context::pick_device() {
         return false;
     }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    if (qci.queueCount == 2)
+        vkGetDeviceQueue(device_, queue_family_, 1, &aux_queue_);
     return true;
 }
 
@@ -226,6 +248,7 @@ void Context::destroy() {
     }
     physical_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
+    aux_queue_ = VK_NULL_HANDLE;
 }
 
 }  // namespace dream::render::vk
