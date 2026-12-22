@@ -1,4 +1,4 @@
-<img src="game/icon.png" width="96" align="right" alt="">
+<p align="center"><img src="docs/portada.jpg" width="100%" alt="SoulCalibur VR"></p>
 
 # SoulCaliVR
 
