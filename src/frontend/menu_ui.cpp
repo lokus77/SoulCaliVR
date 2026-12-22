@@ -226,6 +226,11 @@ constexpr CtlRow kCtlRows[] = {
     {dream::render::PadControl::Right, "D-Pad Right"},
 };
 
+// The headset's buttons as the player knows them, in VrButton's order.
+constexpr const char* kVrButtonNames[dream::render::kVrButtonCount] = {
+    "A (right)",     "B (right)", "X (left)",  "Y (left)", "Left trigger",
+    "Right trigger", "Left grip", "Right grip"};
+
 const char* ctl_label(unsigned control) {
     for (const auto& r : kCtlRows)
         if (static_cast<unsigned>(r.c) == control)
@@ -719,9 +724,10 @@ std::string MenuUi::controls_cards() {
         const bool pad = p < pads_.size();
         const bool usable = p == 0 || pad;
         std::string icon = utf8(pad || p > 0 ? kDeviceGamepad : kDeviceKeyboard);
-        std::string dev = pad ? pads_[p] : (p == 0 ? std::string(tr("Keyboard")) : tr("No controller"));
-        std::string dev2 = p == 0 && pad ? tr("+ Keyboard") : (p == 0 ? tr("Connect a controller at any time") : "");
-        s += "<div class=\"ccard-wrap\"><div class=\"ccard-label\">" + std::string(tr("Player ")) + std::to_string(p + 1) +
+        std::string dev = pad ? pads_[p] : (p == 0 ? std::string(tr("Keyboard/controllers")) : tr("No controller"));
+        std::string dev2 = p == 0 && pad ? tr("+ Keyboard/controllers") : (p == 0 ? tr("Connect a controller at any time") : "");
+        s += "<div class=\"ccard-wrap\"><div class=\"ccard-label\">" +
+             (players > 1 ? tr("Player ") + std::to_string(p + 1) : std::string()) +
              "</div><div class=\"ccard" + std::string(usable ? "" : " empty") +
              "\"><div class=\"cicon\">" + icon + "</div><div class=\"cdev\">" + esc(dev) +
              "</div><div class=\"cdev2\">" + esc(dev2) + "</div></div>";
@@ -731,36 +737,55 @@ std::string MenuUi::controls_cards() {
              (usable ? "ctl-edit:" + std::to_string(p) : std::string()) +
              "\">" + tr("Edit Profile") + "</div></div>";
     }
-    s += "</div><div class=\"cnote\">" + std::string(tr("Controllers play in the order they are connected; the "
-         "keyboard plays as player 1. Every controller uses the controller profile.")) + "</div>";
+    s += "</div><div class=\"cnote\">" + std::string(players > 1 ? tr("Controllers play in the order they are connected; the "
+         "keyboard plays as player 1. Every controller uses the controller profile.")
+         : tr("The keyboard, a controller and the headset's controllers all work at once. "
+              "Each has its own profile.")) + "</div>";
     return s;
 }
 
 std::string MenuUi::controls_mappings() {
-    const bool kb = ctl_device_ == 0;
+    const bool kb = ctl_device_ == 0, vr = ctl_device_ == 2;
+    const bool one_player = cfg_.port && cfg_.port->players == 1;
     std::string s = "<div class=\"chead\">";
     if (capture_.active)
         s += std::string("<div class=\"ctitle rec\">") +
-             (kb ? tr("Press a key for ") : tr("Press a button or move a stick for ")) +
+             (kb   ? tr("Press a key for ")
+              : vr ? tr("Press a button for ")
+                   : tr("Press a button or move a stick for ")) +
              ctl_label(capture_.control) + "</div><div class=\"pspacer\"></div><div "
-             "class=\"chint\">" + (kb ? tr("Esc cancels") : tr("Select or Esc cancels")) + "</div>";
+             "class=\"chint\">" + (kb   ? tr("Esc cancels")
+                                  : vr ? tr("The menu button cancels")
+                                       : tr("Select or Esc cancels")) + "</div>";
     else
         s += std::string("<div class=\"ctitle\">") + tr("Editing: ") +
-             (kb ? tr("Keyboard profile") : tr("Controller profile")) +
+             (kb   ? tr("Keyboard profile")
+              : vr ? tr("VR controllers profile")
+                   : tr("Controller profile")) +
              "</div><div class=\"pspacer\"></div><div id=\"c-back\" class=\"button "
              "focusable\" act=\"ctl-back\">" + std::string(tr("Go back")) + "</div>";
     s += "</div>";
     const auto& dev = editing();
     const std::string how =
-        kb ? tr("Click a box, or press Enter on it, then press the key to use. Escape cancels.")
+        kb ? std::string(tr("Click a box, or press Enter on it, then press the key to use. Escape cancels."))
+        : vr ? std::string(vr_live() ? tr("Press A on a box, then the button to use: A, B, X, Y, a trigger or a "
+                                          "grip. It leaves the box it was in.")
+                                     : tr("To change them, start the game with the headset on and hold the left "
+                                          "stick down: this menu opens there."))
            : tr("Click a box, or press ") + glyph(kGlyphA) +
                  tr(" on it, then press the button or move the stick to use. Select or Escape "
                  "cancels.");
-    const std::string who = kb ? tr("The keyboard plays as player 1, together with the first "
+    const std::string who = vr           ? tr("The sticks, Start and recentring are fixed. In this menu A, B and "
+                                               "the triggers always do the same.")
+                            : one_player ? tr("The keyboard, a controller and the headset's controllers all "
+                                              "work at once. Each has its own profile.")
+                            : kb         ? tr("The keyboard plays as player 1, together with the first "
                                  "controller.")
                                : tr("Every controller uses this profile; controller 1 plays as "
                                  "player 1, controller 2 as player 2.");
     for (const auto& r : kCtlRows) {
+        if (vr && !dream::render::vr_pad_control(r.c))
+            continue;
         const unsigned i = static_cast<unsigned>(r.c);
         const std::string key = id_safe(dream::render::pad_control_key(r.c));
         const std::string row = "b-" + key;
@@ -777,7 +802,12 @@ std::string MenuUi::controls_mappings() {
             std::string inner;
             if (rec)
                 inner = "<span class=\"brec\"></span>";
-            else if (b.bound()) {
+            else if (vr) {
+                const auto v = vr_pad_.button_for(r.c, slot);
+                if (v != dream::render::VrButton::Count)
+                    inner = std::string("<span class=\"btext\">") +
+                            tr(kVrButtonNames[static_cast<unsigned>(v)]) + "</span>";
+            } else if (b.bound()) {
                 const std::string g = binding_glyph(b);
                 inner = g.empty() ? "<span class=\"btext\">" + esc(b.label()) + "</span>"
                                   : "<span class=\"bglyph\">" + g + "</span>";
@@ -793,21 +823,23 @@ std::string MenuUi::controls_mappings() {
 }
 
 std::string MenuUi::controls_footer() {
-    const bool kb = ctl_device_ == 0;
+    const bool kb = ctl_device_ == 0, vr = ctl_device_ == 2;
     descs_["c-dev"] = {tr("Controller / keyboard"),
-                       tr("Which profile you are editing. Both are live at once: the keyboard "
+                       tr("Which profile you are editing. All are live at once: the keyboard "
                        "still works with a controller plugged in."),
                        true};
     descs_["c-reset"] = {tr("Reset to defaults"),
                          std::string(tr("Puts every binding in the ")) +
-                             (kb ? tr("keyboard") : tr("controller")) +
+                             (kb ? tr("keyboard") : vr ? tr("VR controllers") : tr("controller")) +
                              tr(" profile back to the original layout."),
                          true};
     return std::string("<div id=\"c-dev\" class=\"ctoggle focusable\" act=\"ctl-device\"><span "
                        "class=\"tg") +
-           (kb ? "" : " on") + "\">" + utf8(kDeviceGamepad) + "</span><span class=\"tg" +
-           (kb ? " on" : "") + "\">" + utf8(kDeviceKeyboard) +
-           "</span></div><div id=\"c-reset\" class=\"button warning focusable\" "
+           (ctl_device_ == 1 ? " on" : "") + "\">" + utf8(kDeviceGamepad) + "</span><span class=\"tg" +
+           (kb ? " on" : "") + "\">" + utf8(kDeviceKeyboard) + "</span>" +
+           (vr_profile() ? std::string("<span class=\"tg tgvr") + (vr ? " on" : "") + "\">VR</span>"
+                         : std::string()) +
+           "</div><div id=\"c-reset\" class=\"button warning focusable\" "
            "act=\"ctl-reset\">" + std::string(tr("Reset to defaults")) + "</div>";
 }
 
@@ -815,7 +847,67 @@ dream::render::DeviceBindings& MenuUi::editing() {
     return ctl_device_ == 0 ? bindings_.keyboard : bindings_.gamepad;
 }
 
+bool MenuUi::vr_live() const {
+    dream::host::VrView v;
+    return mode_ == Mode::InGame && host_.vr_buttons && host_.vr_view && host_.vr_view(v);
+}
+
+bool MenuUi::vr_profile() const {
+    const std::string vr = cfg_.settings->get("vr");
+    return vr_live() || !(vr.empty() || vr == "false" || vr == "0");
+}
+
+void MenuUi::save_vr_pad() {
+    dream::render::VrPadLayout original;
+    if (cfg_.port && cfg_.port->vr_pad)
+        cfg_.port->vr_pad(original);
+    // The title's own layout is saved as nothing, so it follows the title's.
+    const std::string text = vr_pad_ == original ? std::string() : vr_pad_.text();
+    // Into the file alone: choices made on this run's command line stay out of it.
+    Settings file;
+    file.load(cfg_.settings->file());
+    file.set("vr_pad", text);
+    cfg_.settings->set("vr_pad", text);
+    std::printf("controls: VR controllers = %s\n", vr_pad_.text().c_str());
+    if (!file.save())
+        std::fprintf(stderr, "controls: cannot write %s\n", u8(file.file()).c_str());
+    if (host_.set_vr_pad)
+        host_.set_vr_pad(vr_pad_);
+}
+
+void MenuUi::finish_vr_capture(dream::render::VrButton b) {
+    vr_pad_.assign(static_cast<dream::render::PadControl>(capture_.control), capture_.slot, b);
+    finish_capture(nullptr);
+    save_vr_pad();
+}
+
+// While a box waits, once a frame: the first button pressed after all were let go. In the other
+// profiles it cancels, as someone in a headset has no other way out of them.
+void MenuUi::vr_capture_tick() {
+    const unsigned held = vr_live() ? host_.vr_buttons() : 0u;
+    if (held == 0) {
+        vr_wait_ = false;
+        vr_armed_ = capture_.active;
+        return;
+    }
+    if (!capture_.active || !vr_armed_)
+        return;
+    vr_armed_ = false;
+    vr_wait_ = true;
+    unsigned i = 0;
+    while (!(held >> i & 1u))
+        ++i;
+    if (ctl_device_ == 2)
+        finish_vr_capture(static_cast<dream::render::VrButton>(i));
+    else
+        finish_capture(nullptr);
+}
+
 void MenuUi::load_bindings() {
+    vr_pad_ = {};
+    if (cfg_.port && cfg_.port->vr_pad)
+        cfg_.port->vr_pad(vr_pad_);
+    vr_pad_.read(cfg_.settings->get("vr_pad"));
     std::string path = host_.bindings_path ? host_.bindings_path() : std::string();
     if (path.empty())
         path = u8(config_dir_ / "bindings.txt");
@@ -854,7 +946,8 @@ void MenuUi::finish_capture(const dream::render::Binding* b) {
                              static_cast<dream::render::PadControl>(control))) +
                   "-" + std::to_string(slot);
     if (!b) {
-        std::printf("controls: capture cancelled\n");
+        if (ctl_device_ != 2 || !vr_wait_)
+            std::printf("controls: capture cancelled\n");
         return;
     }
     editing().slot(static_cast<dream::render::PadControl>(control), slot) = *b;
@@ -877,7 +970,7 @@ bool MenuUi::capture_event(const SDL_Event& ev) {
             return true;
         }
         if (!kb)
-            return true;
+            return true;  // also the headset's profile
         const char* n = SDL_GetScancodeName(ev.key.scancode);
         if (!n || !*n)
             return true;
@@ -890,7 +983,8 @@ bool MenuUi::capture_event(const SDL_Event& ev) {
             finish_capture(nullptr);
             return true;
         }
-        if (kb)
+        // `which` 0: the headset's controllers, which the engine turns into pad events.
+        if (kb || ctl_device_ == 2 || (ev.gbutton.which == 0 && vr_live()))
             return true;
         const char* n =
             SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(ev.gbutton.button));
@@ -901,7 +995,7 @@ bool MenuUi::capture_event(const SDL_Event& ev) {
         return true;
     }
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
-        if (kb || std::abs(static_cast<int>(ev.gaxis.value)) < 16384)
+        if (kb || ctl_device_ == 2 || std::abs(static_cast<int>(ev.gaxis.value)) < 16384)
             return true;
         const char* n = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(ev.gaxis.axis));
         if (!n || !*n)
@@ -1496,18 +1590,29 @@ void MenuUi::run_act(const std::string& act, Rml::Event* ev) {
     } else if (kind == "ctl-edit") {
         const unsigned p = static_cast<unsigned>(std::atoi(arg.c_str()));
         ctl_view_ = 1;
-        ctl_device_ = p < pads_.size() ? 1 : 0;
-        want_focus_ = "s-" + id_safe(dream::render::pad_control_key(kCtlRows[0].c)) + "-0";
+        ctl_device_ = p == 0 && vr_live() ? 2 : p < pads_.size() ? 1 : 0;
+        want_focus_ = "s-" +
+                      id_safe(dream::render::pad_control_key(
+                          ctl_device_ == 2 ? dream::render::PadControl::A : kCtlRows[0].c)) +
+                      "-0";
         dirty_ = true;
     } else if (kind == "ctl-back") {
         back();
     } else if (kind == "ctl-device") {
-        ctl_device_ = 1 - ctl_device_;
+        // Left to right as drawn: controller, keyboard, the headset's.
+        ctl_device_ = ctl_device_ == 1 ? 0 : ctl_device_ == 0 && vr_profile() ? 2 : 1;
         capture_.active = false;
         want_focus_ = "c-dev";
         dirty_ = true;
     } else if (kind == "bind") {
         const auto c2 = arg.find(':');
+        if (ctl_device_ == 2 && !vr_live()) {
+            toast_ = tr("Change them from the headset, while playing");
+            toast_until_ = SDL_GetTicks() + 2500;
+            dirty_ = redraw_ = true;
+            return;
+        }
+        vr_armed_ = false;
         capture_.active = true;
         capture_.control = static_cast<unsigned>(std::atoi(arg.substr(0, c2).c_str()));
         capture_.slot = c2 == std::string::npos
@@ -1517,14 +1622,26 @@ void MenuUi::run_act(const std::string& act, Rml::Event* ev) {
         dirty_ = true;
     } else if (kind == "ctl-clear") {
         const auto c = static_cast<dream::render::PadControl>(std::atoi(arg.c_str()));
-        for (unsigned slot = 0; slot < dream::render::kBindingSlots; ++slot)
-            editing().slot(c, slot) = dream::render::Binding{};
-        save_bindings();
+        if (ctl_device_ == 2) {
+            vr_pad_.clear(c);
+            save_vr_pad();
+        } else {
+            for (unsigned slot = 0; slot < dream::render::kBindingSlots; ++slot)
+                editing().slot(c, slot) = dream::render::Binding{};
+            save_bindings();
+        }
         dirty_ = true;
     } else if (kind == "ctl-reset") {
-        const auto d = dream::render::Bindings::defaults();
-        editing() = ctl_device_ == 0 ? d.keyboard : d.gamepad;
-        save_bindings();
+        if (ctl_device_ == 2) {
+            vr_pad_ = {};
+            if (cfg_.port && cfg_.port->vr_pad)
+                cfg_.port->vr_pad(vr_pad_);
+            save_vr_pad();
+        } else {
+            const auto d = dream::render::Bindings::defaults();
+            editing() = ctl_device_ == 0 ? d.keyboard : d.gamepad;
+            save_bindings();
+        }
         dirty_ = true;
     } else if (kind == "rebind") {
         if (host_.open_bindings)
@@ -1737,6 +1854,8 @@ bool MenuUi::handle(const SDL_Event& ev, const MouseMap& map) {
         return false;
     if (capture_.active && capture_event(ev))
         return true;
+    if (vr_wait_ && ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.which == 0)
+        return true;
     switch (ev.type) {
     case SDL_EVENT_KEY_DOWN: {
         const SDL_Keycode k = ev.key.key;
@@ -1843,6 +1962,7 @@ void MenuUi::tick() {
         verifying_ = false;
         dirty_ = true;
     }
+    vr_capture_tick();
     if (held_ != Rml::Input::KI_UNKNOWN && SDL_GetTicks() >= repeat_at_) {
         repeat_at_ = SDL_GetTicks() + 95;
         key(held_);

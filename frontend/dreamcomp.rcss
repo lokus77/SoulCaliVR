@@ -612,6 +612,7 @@ body.ingame #panel { background-color: rgba(8, 12, 22, 228); }
 	color: rgba(255, 255, 255, 110);
 	border-radius: 18dp;
 }
+.ctoggle .tg.tgvr { font-family: Inter; font-size: 17dp; font-weight: bold; }
 .ctoggle .tg.on { background-color: #f79e08; color: #ffffff; }
 .ctoggle:hover { background-color: rgba(247, 158, 8, 77); }
 .ctoggle:focus { border-color: #ffd794; }

@@ -75,13 +75,20 @@ and frame count, other moves). Read as the effects drawing more random numbers w
 
 ## The controllers' buttons
 
-`XrScreen::layout` (`engine/render/include/dream/render/vr_pad.h`, tests `test_vr_pad.cpp`) says which pad
+`XrScreen::set_layout()` (`engine/render/include/dream/render/vr_pad.h`, tests `test_vr_pad.cpp`) says which pad
 control each button stands for; a port sets it with `PortInfo::vr_pad`. Default: A B X Y and the
 triggers as printed, grips unused. A trigger or grip standing for a button is pressed from half its
-travel and let go below 30 %. Not a player setting yet: the Controls tab does not know the
-headset's controllers, and capturing a key there does not work with them (user report, 2026-12-22).
+travel and let go below 30 %.
 
-Soulcalibur EU, chosen by the user, for the game's own TYPE A setup:
+The player changes it in the Controls tab, from the headset: a third profile next to the controller's and
+the keyboard's. A box waits until every button is let go, then takes the first one pressed
+(`MenuUi::vr_capture_tick()`, `XrScreen::buttons()`); the menu button cancels. A button stands for one
+control, so it leaves the box it had. Saved at once as `vr_pad`
+(`a:x b:y x:rtrigger y:none trigger_l:ltrigger ...`), empty while it is the port's own; read by
+`Core::vr_pad`. In the other two profiles any button of the headset cancels a waiting box. In the
+launcher the profile can be seen, cleared and reset, not captured: OpenXR starts with the game.
+
+Soulcalibur EU's default, chosen by the user, for the game's own TYPE A setup:
 
 | Headset | Dreamcast | In a fight |
 |---|---|---|
@@ -102,7 +109,7 @@ Start, as before. A selects, B, Start or another hold closes, triggers change ta
 | Piece | Where |
 |---|---|
 | Picture | `XrScreen::publish_menu()`: a quad layer and swapchain of its own, at 0.7 of the screen's distance (1.6 m at most), about 48 degrees high whatever the screen's size |
-| Input | `Live::vr_menu_input()` turns the controllers into SDL pad events, the path a pad takes; A, B and the triggers as printed (`XrScreen::button()`), whatever they are in the game |
+| Input | `Live::vr_menu_input()` turns the controllers into SDL pad events, the path a pad takes; A, B and the triggers as printed (`XrScreen::buttons()`), whatever they are in the game |
 | Pause | `Core::guest_paused()`: the game waits while the menu is open in a headset; vibration stops |
 | After closing | The game sees no buttons until all are let go (closing with B is not a kick) |
 | VR tab | Depth, size, distance and recentre act at once; VR mode with Apply, 3D/flat without a restart |

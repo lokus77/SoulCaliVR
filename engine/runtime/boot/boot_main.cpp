@@ -414,12 +414,17 @@ struct Live {
         auto dir = [&](PadControl c, float v, bool axis) {
             return axis && v > (vr_pad_was[static_cast<unsigned>(c)] ? 0.3f : 0.55f);
         };
+        const unsigned held = xr.buttons();
+        auto button = [&](dream::render::VrButton b) {
+            return (held >> static_cast<unsigned>(b) & 1u) != 0;
+        };
+        using dream::render::VrButton;
         const std::pair<PadControl, bool> now[] = {
-            {PadControl::A, xr.button(PadControl::A) > 0.5f},
-            {PadControl::B, xr.button(PadControl::B) > 0.5f},
+            {PadControl::A, button(VrButton::A)},
+            {PadControl::B, button(VrButton::B)},
             {PadControl::Start, value(PadControl::Start) > 0.5f},
-            {PadControl::LeftTrigger, xr.button(PadControl::LeftTrigger) > 0.5f},
-            {PadControl::RightTrigger, xr.button(PadControl::RightTrigger) > 0.5f},
+            {PadControl::LeftTrigger, button(VrButton::TriggerLeft)},
+            {PadControl::RightTrigger, button(VrButton::TriggerRight)},
             {PadControl::Left, dir(PadControl::Left, -x, wide)},
             {PadControl::Right, dir(PadControl::Right, x, wide)},
             {PadControl::Up, dir(PadControl::Up, -y, !wide)},
@@ -667,7 +672,9 @@ struct Live {
         xr.allow_world = can_immerse;
         if (vr_ready) {
             std::string xr_error;
-            for (auto* e : dream::host::extensions()) e->vr_pad(xr.layout);
+            dream::render::VrPadLayout layout;
+            for (auto* e : dream::host::extensions()) e->vr_pad(layout);
+            xr.set_layout(layout);
             vr_on = xr.start(window.context(), w, h, xr_error);
             if (!vr_on)
                 std::printf("xr: %s; playing on the monitor only\n", xr_error.c_str());
@@ -2792,6 +2799,8 @@ int main(int argc, char** argv) {
                 lp->follow_camera = v.follow;
             };
             hc.vr_recentre = [lp] { lp->xr.recentre(); };
+            hc.vr_buttons = [lp] { return lp->vr_on ? lp->xr.buttons() : 0u; };
+            hc.set_vr_pad = [lp](const dream::render::VrPadLayout& l) { lp->xr.set_layout(l); };
             hc.set_fullscreen = [lp](bool on) { lp->window.set_fullscreen(on); };
             hc.fullscreen = [lp] { return lp->window.fullscreen(); };
             hc.window_aspect = [lp] {

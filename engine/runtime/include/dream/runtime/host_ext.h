@@ -129,6 +129,10 @@ struct HostControls {
     std::function<bool(VrView&)> vr_view;
     std::function<void(const VrView&)> set_vr_view;
     std::function<void()> vr_recentre;
+    // The headset's controllers: the buttons held now (bit n: render/vr_pad.h, VrButton n), and
+    // what they stand for from now on.
+    std::function<unsigned()> vr_buttons;
+    std::function<void(const render::VrPadLayout&)> set_vr_pad;
     std::function<void(bool)> set_fullscreen;
     std::function<bool()> fullscreen;
     std::function<void(float)> set_volume;       // 0..1, master output level

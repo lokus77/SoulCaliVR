@@ -30,7 +30,8 @@ void XrScreen::rumble(float, unsigned) {}
 void XrScreen::publish_menu(const std::uint32_t*, std::uint32_t, std::uint32_t) {}
 void XrScreen::hide_menu() {}
 bool XrScreen::take_menu_press() { return false; }
-float XrScreen::button(PadControl) const { return 0.0f; }
+void XrScreen::set_layout(const VrPadLayout&) {}
+unsigned XrScreen::buttons() const { return 0; }
 void XrScreen::recentre() {}
 std::string XrScreen::runtime_name() const { return {}; }
 bool XrScreen::exit_requested() const noexcept { return false; }
@@ -131,9 +132,10 @@ struct XrScreen::Impl {
     XrAction stick_l = XR_NULL_HANDLE, stick_r = XR_NULL_HANDLE;
     XrAction trig_l = XR_NULL_HANDLE, trig_r = XR_NULL_HANDLE;
     XrAction grip_l = XR_NULL_HANDLE, grip_r = XR_NULL_HANDLE;
+    std::mutex layout_mutex;
     VrPadLayout layout;
-    bool pressed[8]{};                       // VrPadMix::add(), one per button
-    std::atomic<float> raw[kPadControlCount]{};  // XrScreen::button()
+    bool pressed[kVrButtonCount]{};     // VrPadMix::add()
+    std::atomic<unsigned> buttons{0};  // XrScreen::buttons()
     XrAction btn_a = XR_NULL_HANDLE, btn_b = XR_NULL_HANDLE, btn_x = XR_NULL_HANDLE,
              btn_y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE, click_l = XR_NULL_HANDLE,
              click_r = XR_NULL_HANDLE;
@@ -348,7 +350,7 @@ struct XrScreen::Impl {
     void clear_pad() {
         ExternalPad& pad = external_pad(0);
         for (auto& v : pad.value) v.store(0.0f, std::memory_order_relaxed);
-        for (auto& v : raw) v.store(0.0f, std::memory_order_relaxed);
+        buttons.store(0, std::memory_order_relaxed);
         for (bool& p : pressed) p = false;
     }
 
@@ -410,24 +412,23 @@ struct XrScreen::Impl {
         put(PadControl::Left, s.x < -0.5f ? 1.0f : 0.0f);
         put(PadControl::Up, s.y > 0.5f ? 1.0f : 0.0f);
         put(PadControl::Down, s.y < -0.5f ? 1.0f : 0.0f);
-        const float a = get_bool(btn_a) ? 1.0f : 0.0f, b = get_bool(btn_b) ? 1.0f : 0.0f;
-        const float tl = get_float(trig_l), tr = get_float(trig_r);
+        const auto on = [&](XrAction action) { return get_bool(action) ? 1.0f : 0.0f; };
+        const float now[kVrButtonCount] = {on(btn_a),         on(btn_b),         on(btn_x),
+                                           on(btn_y),         get_float(trig_l), get_float(trig_r),
+                                           get_float(grip_l), get_float(grip_r)};
         VrPadMix mix;
-        mix.add(layout.a, a, pressed[0]);
-        mix.add(layout.b, b, pressed[1]);
-        mix.add(layout.x, get_bool(btn_x) ? 1.0f : 0.0f, pressed[2]);
-        mix.add(layout.y, get_bool(btn_y) ? 1.0f : 0.0f, pressed[3]);
-        mix.add(layout.trigger_left, tl, pressed[4]);
-        mix.add(layout.trigger_right, tr, pressed[5]);
-        mix.add(layout.grip_left, get_float(grip_l), pressed[6]);
-        mix.add(layout.grip_right, get_float(grip_r), pressed[7]);
-        for (PadControl c : {PadControl::A, PadControl::B, PadControl::X, PadControl::Y,
-                             PadControl::LeftTrigger, PadControl::RightTrigger})
-            put(c, mix.value[static_cast<unsigned>(c)]);
-        for (const auto& [c, v] : {std::pair{PadControl::A, a}, std::pair{PadControl::B, b},
-                                   std::pair{PadControl::LeftTrigger, tl},
-                                   std::pair{PadControl::RightTrigger, tr}})
-            raw[static_cast<unsigned>(c)].store(v, std::memory_order_relaxed);
+        unsigned mask = 0;
+        {
+            std::lock_guard<std::mutex> lock(layout_mutex);
+            for (unsigned i = 0; i < kVrButtonCount; ++i) {
+                mix.add(layout.to[i], now[i], pressed[i]);
+                mask |= pressed[i] ? 1u << i : 0u;
+            }
+        }
+        buttons.store(mask, std::memory_order_relaxed);
+        for (unsigned i = 0; i < kPadControlCount; ++i)
+            if (vr_pad_control(static_cast<PadControl>(i)))
+                put(static_cast<PadControl>(i), mix.value[i]);
         // Left stick click: held, the menu; let go before that, Start.
         const bool click = get_bool(click_l);
         start_pulse = std::max(0.0f, start_pulse - dt);
@@ -1130,7 +1131,6 @@ bool XrScreen::start(Context& ctx, std::uint32_t width, std::uint32_t height,
     x.cell_w = width;
     x.cell_h = height;
     x.eye_w = x.eye_h = 0;
-    m->layout = layout;
     if (allow_world) {
         std::uint32_t n = 0;
         XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW},
@@ -1322,10 +1322,11 @@ void XrScreen::hide_menu() {
 }
 
 bool XrScreen::take_menu_press() { return m->menu_press.exchange(false); }
-float XrScreen::button(PadControl c) const {
-    return c < PadControl::Count ? m->raw[static_cast<unsigned>(c)].load(std::memory_order_relaxed)
-                                 : 0.0f;
+void XrScreen::set_layout(const VrPadLayout& layout) {
+    std::lock_guard<std::mutex> lock(m->layout_mutex);
+    m->layout = layout;
 }
+unsigned XrScreen::buttons() const { return m->buttons.load(std::memory_order_relaxed); }
 void XrScreen::recentre() { m->recentre_asked = true; }
 
 void XrScreen::publish_stereo(VkImage left, VkImage right, std::uint32_t w, std::uint32_t h) {

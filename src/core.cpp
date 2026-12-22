@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "dream/render/display_list.h"
+#include "dream/render/vr_pad.h"
 #include "dream/runtime/host_ext.h"
 #include "dream/runtime/system.h"
 #include "dreamcomp/port.h"
@@ -287,7 +288,7 @@ public:
             const std::string key = kv.substr(0, eq);
             if (eq != std::string::npos &&
                 (key == "texture_pack" || key == "dump_textures" || key == "aspect" ||
-                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "vr_camera" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
+                 key == "fullscreen" || key == "vr" || key == "vr_depth" || key == "vr_size" || key == "vr_distance" || key == "vr_camera" || key == "vr_pad" || key == "scale" || key == "rumble" || key == "mods" || key == "volume" || key == "clip" ||
                  key == "fps" || key == "frame_timing" || key == "latency"))
                 g_settings.set(key, kv.substr(eq + 1));
         }
@@ -565,6 +566,7 @@ public:
     void vr_pad(dream::render::VrPadLayout& layout) override {
         if (g_port && g_port->vr_pad)
             g_port->vr_pad(layout);
+        layout.read(g_settings.get("vr_pad"));  // the player's own, from the Controls tab
     }
     void open_view(dream::System& sys, bool on) override {
         if (has_world_camera())

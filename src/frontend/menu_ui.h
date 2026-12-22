@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dream/render/input.h"
+#include "dream/render/vr_pad.h"
 #include "dream/runtime/host_ext.h"
 #include "dream/translator/config/game_config.h"
 #include "launcher_model.h"
@@ -52,6 +53,8 @@ struct UiHost {
     std::function<bool(dream::host::VrView&)> vr_view;
     std::function<void(const dream::host::VrView&)> set_vr_view;
     std::function<void()> vr_recentre;
+    std::function<unsigned()> vr_buttons;
+    std::function<void(const dream::render::VrPadLayout&)> set_vr_pad;
 };
 
 struct UiConfig {
@@ -169,6 +172,16 @@ private:
     dream::render::DeviceBindings& editing();
     bool capture_event(const SDL_Event& ev);
     void finish_capture(const dream::render::Binding* b);
+    // The headset's controllers, the third profile: which button stands for what (vr_pad.h), in
+    // the settings file as `vr_pad`. Buttons are read from the headset, not from pad events.
+    bool vr_live() const;     // playing in a headset
+    bool vr_profile() const;  // worth showing: in a headset, or VR is on in the settings
+    void save_vr_pad();
+    void finish_vr_capture(dream::render::VrButton b);
+    void vr_capture_tick();
+    dream::render::VrPadLayout vr_pad_;
+    bool vr_armed_ = false;  // capture: every button has been let go since it began
+    bool vr_wait_ = false;   // after it: the button just assigned does nothing until let go
 
     UiConfig cfg_;
     Mode mode_;
@@ -203,7 +216,7 @@ private:
     dream::render::Bindings bindings_;
     bool bindings_loaded_ = false;
     int ctl_view_ = 0;    // 0 player cards, 1 mappings
-    int ctl_device_ = 1;  // 0 keyboard, 1 controller
+    int ctl_device_ = 1;  // 0 keyboard, 1 controller, 2 the headset's
     struct Capture {
         bool active = false;
         unsigned control = 0, slot = 0;

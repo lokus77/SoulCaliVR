@@ -11,7 +11,7 @@
 //
 //   left stick         analogue stick, and the d-pad past half travel
 //   A B X Y, triggers,
-//   grips              what `layout` says (vr_pad.h); by default A B X Y and the triggers
+//   grips              what set_layout() says (vr_pad.h); by default A B X Y and the triggers
 //   left menu button   Start (also: a short left stick click)
 //   left stick click   held: the menu (take_menu_press())
 //   right stick        up/down: screen size, left/right: screen distance
@@ -75,11 +75,11 @@ public:
         float raw[2][11];    // the runtime's own pose and angles
     };
     bool allow_world = false;
-    // What the buttons stand for in the game. Set before start().
-    VrPadLayout layout;
-    // The buttons themselves, 0..1, whatever they stand for: A, B, LeftTrigger or RightTrigger.
-    // For a menu of our own. Any thread.
-    float button(PadControl c) const;
+    // What the buttons stand for in the game. Any time, any thread.
+    void set_layout(const VrPadLayout& layout);
+    // The buttons held now, whatever they stand for: bit n is VrButton n. For a menu of our own.
+    // Any thread.
+    unsigned buttons() const;
     std::uint32_t eye_width() const noexcept;
     std::uint32_t eye_height() const noexcept;
     bool world_eyes(Eyes& out) const;

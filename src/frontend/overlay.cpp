@@ -356,6 +356,8 @@ struct Overlay::Impl {
         };
         host.set_vr_view = dream::host::host_controls().set_vr_view;
         host.vr_recentre = dream::host::host_controls().vr_recentre;
+        host.vr_buttons = dream::host::host_controls().vr_buttons;
+        host.set_vr_pad = dream::host::host_controls().set_vr_pad;
         ui = std::make_unique<MenuUi>(cfg, Mode::InGame, host);
         if (!context || !ui->load(context, &err)) {
             std::fprintf(stderr, "overlay: %s\n", err.c_str());
