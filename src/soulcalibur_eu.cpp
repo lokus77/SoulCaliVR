@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "dream/render/immersive.h"
+#include "dream/render/vr_pad.h"
 #include "dream/runtime/host_ext.h"
 #include "dream/runtime/system.h"
 
@@ -97,6 +98,18 @@ void open_view(dream::System& sys, bool on) {
             std::memcpy(sys.memory.ram() + at, &one, sizeof one);
 }
 
+// The headset's controllers, for the game's own TYPE A setup: X and Y attack (A, B), B kicks, A and L
+// guard, R is A+B+K. Everything a fight needs is in the right hand; X also confirms in the menus.
+void vr_pad(dream::render::VrPadLayout& l) {
+    using dream::render::PadControl;
+    l.a = PadControl::X;
+    l.b = PadControl::Y;
+    l.trigger_right = PadControl::B;
+    l.grip_right = PadControl::A;
+    l.x = PadControl::RightTrigger;
+    l.y = PadControl::Count;
+}
+
 const dreamcomp::PortInfo kInfo = [] {
     dreamcomp::PortInfo p;
     p.id = "soulcalibur_eu";
@@ -105,6 +118,7 @@ const dreamcomp::PortInfo kInfo = [] {
     p.on_vblank = &hit_vibration;
     p.camera = &camera;
     p.open_view = &open_view;
+    p.vr_pad = &vr_pad;
     return p;
 }();
 dreamcomp::RegisterPort g_register(kInfo);
