@@ -700,6 +700,15 @@ struct Overlay::Impl {
         run_guest_actions();
         if (!open.load() || !px || w == 0 || h == 0)
             return;
+        {
+            // Only a test screenshot is composited here. A frame that comes this way because the
+            // window-sized image is not ready yet goes without the menu: asking for this mode too
+            // had the worker drawing each in turn, now and then never the one wanted, and the
+            // menu stayed unseen until the next key (2026-12-22).
+            std::lock_guard<std::mutex> lock(q);
+            if (!shot_pending)
+                return;
+        }
         const DrawMode mode{w, h, vw, vh, true};
         take_image(mode);
         if (shown.mode != mode || shown.px.empty())
