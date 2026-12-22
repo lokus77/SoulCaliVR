@@ -1,7 +1,7 @@
 # PCVR (OpenXR)
 
 Setting `vr` (menu: VR, VR mode): `false`, `true` (3D, default when on), `flat` or
-`immersive` (titles that support it: Soulcalibur EU); `vr_camera` `steps` or `follow`; `vr_depth`
+`immersive` (titles that support it: Soulcalibur EU); `vr_camera` `follow` (default) or `steps`; `vr_depth`
 in percent; `vr_size` and `vr_distance` in metres (menu: VR tab). Flags: `--vr`, `--vr-flat`, `--vr-immersive`, `--vr-follow`, `--vr-depth N`, `--vr-distance M`,
 `--vr-size M`. The monitor window stays as it is. Controls: `vk/xr.h`.
 
@@ -60,7 +60,8 @@ without it (2446 renders in 2850 frames).
 
 **The player's place.** The world must not drift past someone standing still. The player keeps a level spot
 until the game's camera has turned 30 degrees or gone 1.6 m, then changes place at once, no more than
-every 45 frames; a cut in the picture acts immediately. `follow` glides with the camera. Eye height 1.3
+every 45 frames; a cut in the picture acts immediately. `follow` glides with the camera
+and is the default: on the headset the user found it looks better than the steps (2026-12-22). Eye height 1.3
 to 1.8 m. Right stick: up and down for height, sideways for nearer or farther; its click puts it back.
 
 **Negative result.** With the view open, the scripted fight does not play out as without it (same clock
@@ -123,8 +124,8 @@ validation messages.
 
 ## Not verified / limits
 
-- Immersive mode has **not** been tried on a headset: comfort of the steps, scale and frame time there
-  are unknown. Only two stages were looked at. Turned far to the side, what lies more than 79 degrees
+- Immersive mode works on a headset (user report, 2026-12-22). Not measured: scale, frame time and long-session
+  comfort there. Only two stages were looked at. Turned far to the side, what lies more than 79 degrees
   from the game's view is missing (black); so is what is behind the player beyond 10 m.
 - The virtual screen, the 3D mode, vibration and the menu work on a headset (user report, 2026-12-22). Not measured:
   latency, long-session comfort, each controller binding, runtimes other than the user's.

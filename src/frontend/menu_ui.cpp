@@ -990,7 +990,7 @@ bool MenuUi::vr_view(dream::host::VrView& v) const {
     v.depth = static_cast<float>(draft_.get_int("vr_depth", 100)) / 100.0f;
     v.stereo = draft_.get("vr") != "flat";
     v.immerse = draft_.get("vr") == "immersive";
-    v.follow = draft_.get("vr_camera") == "follow";
+    v.follow = draft_.get("vr_camera") != "steps";
     v.can_immerse = port() && port()->camera && port()->open_view;
     return false;
 }
@@ -1067,7 +1067,7 @@ std::string MenuUi::tab_vr() {
                        true);
     if (mode == "immersive")
         s += row_radio("vr_camera", tr("Your place"),
-                       {{"steps", tr("Fixed")}, {"follow", tr("Follow the camera")}},
+                       {{"follow", tr("Follow the camera")}, {"steps", tr("Fixed")}},
                        v.follow ? "follow" : "steps",
                        tr("<b>Fixed</b>: the ring stays still around you, and you change place at "
                           "once when the fight moves away.<br/><b>Follow the camera</b>: you glide "

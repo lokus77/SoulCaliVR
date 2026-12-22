@@ -318,14 +318,14 @@ public:
             args.push_back("--fullscreen");
         // PCVR (engine vk/xr.h): the picture also on a virtual screen in an OpenXR headset.
         // vr: false, true (stereoscopic 3D), flat or immersive; vr_depth: percent; vr_size,
-        // vr_distance: metres; vr_camera (immersive): steps or follow.
+        // vr_distance: metres; vr_camera (immersive): follow (default) or steps.
         const bool vr_flat = g_settings.get("vr") == "flat";
         const bool vr_immersive = g_settings.get("vr") == "immersive";
         if (vr_on_setting() && !has_flag(args, "--vr") && !has_flag(args, "--vr-preview"))
             args.push_back("--vr");
         if (vr_immersive && !has_flag(args, "--vr-immersive"))
             args.push_back("--vr-immersive");
-        if (g_settings.get("vr_camera") == "follow" && !has_flag(args, "--vr-follow"))
+        if (g_settings.get("vr_camera") != "steps" && !has_flag(args, "--vr-follow"))
             args.push_back("--vr-follow");
         if (vr_flat && !has_flag(args, "--vr-flat"))
             args.push_back("--vr-flat");
