@@ -108,7 +108,8 @@ void vr_pad(dream::render::VrPadLayout& l) {
     l[VrButton::TriggerRight] = PadControl::B;
     l[VrButton::GripRight] = PadControl::A;
     l[VrButton::X] = PadControl::RightTrigger;
-    l[VrButton::Y] = PadControl::Count;
+    l[VrButton::Y] = PadControl::LeftTrigger;
+    l[VrButton::TriggerLeft] = PadControl::Count;
 }
 
 const dreamcomp::PortInfo kInfo = [] {
