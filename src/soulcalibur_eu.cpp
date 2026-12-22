@@ -125,6 +125,7 @@ const dreamcomp::PortInfo kInfo = [] {
     dreamcomp::PortInfo p;
     p.id = "soulcalibur_eu";
     p.title = "SoulCaliVR";  // this project; the disc's own title is in the .toml
+    p.author = "LoKuS";
     p.players = 1;  // one card in the Controls tab; a second pad still plays as player 2
     p.on_vblank = &hit_vibration;
     p.camera = &camera;
