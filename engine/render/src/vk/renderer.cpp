@@ -564,8 +564,10 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
                     static_cast<std::uint32_t>(std::max(0.0f, y1 - y0))};
         return r;
     };
-    // Immersive: a rectangle of the game's screen means nothing to an eye that is elsewhere.
-    const bool clip_off = std::getenv("DREAM_NO_TILE_CLIP") != nullptr || geometry.world;
+    const bool no_clip = std::getenv("DREAM_NO_TILE_CLIP") != nullptr;
+    // Immersive: a rectangle of the target means nothing to an eye that is elsewhere. The shader
+    // cuts the panel's strips (lists in menus) in the game's own pixels; the scene is not cut.
+    const bool clip_off = no_clip || geometry.world;
     VkPipeline bound = VK_NULL_HANDLE;
     modifier_triangles = 0;
     bool volumes_drawn = false;
@@ -653,6 +655,13 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
                 push.clip[2] = static_cast<float>(r.offset.x) + static_cast<float>(r.extent.width);
                 push.clip[3] = static_cast<float>(r.offset.y) + static_cast<float>(r.extent.height);
             }
+        }
+        if (geometry.world && !no_clip && item.place == Place::Panel && (p.tile_clip & 3u) >= 2u) {
+            push.mode |= (p.tile_clip & 3u) == 3u ? 512 : 4096;
+            push.clip[0] = static_cast<float>(p.clip_x0);
+            push.clip[1] = static_cast<float>(p.clip_y0);
+            push.clip[2] = static_cast<float>(p.clip_x1);
+            push.clip[3] = static_cast<float>(p.clip_y1);
         }
         // Fog control in bits 7-8 (2 = none).
         push.mode |= static_cast<std::int32_t>((fog_off ? 2u : (tsp_fog_control(p.tsp) & 3u)) << 7);

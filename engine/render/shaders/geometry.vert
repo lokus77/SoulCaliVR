@@ -31,6 +31,8 @@ layout(location = 0) out vec4 v_base;
 layout(location = 1) out vec4 v_offset;
 layout(location = 2) out vec3 v_uv;  // xy over w, and 1/w in z
 layout(location = 3) out float v_fog;
+layout(location = 5) out vec2 v_screen;  // where the game put it, in its own pixels
+layout(location = 4) flat out float v_layer;  // 1/w as sent: strips in front of the scene are flat
 
 // The screen as a window seen from another eye (stereo.h). eye.z = 0: the game's own picture.
 vec4 place(vec3 pos) {
@@ -48,11 +50,11 @@ vec4 place(vec3 pos) {
 
 void main() {
     float inv_w = in_pos.z;
-    if ((push.mode & 1024) != 0)
+    v_layer = inv_w;
+    v_screen = in_pos.xy;
+    if ((push.mode & 3072) == 1024)
         inv_w = min(inv_w, 10000.0);
     const vec3 pos = vec3(in_pos.xy, inv_w);
-    if ((push.mode & 2048) != 0)
-        inv_w *= 200.0;
     v_base = in_base * inv_w;
     v_offset = in_offset * inv_w;
     v_uv = vec3(in_uv * inv_w, inv_w);

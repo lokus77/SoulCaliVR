@@ -64,6 +64,12 @@ every 45 frames; a cut in the picture acts immediately. `follow` glides with the
 and is the default: on the headset the user found it looks better than the steps (2026-12-22). Eye height 1.3
 to 1.8 m. Right stick: up and down for height, sideways for nearer or farther; its click puts it back.
 
+**Menus over the scene.** The game stacks menu layers by 1/w (2000 to 2210 in the pause menu) and
+hides a lower menu behind the box of the one above. HUD and menus therefore keep their own order in
+the top 36 % of the depth range, and the scene stays below it. Lists are cut with user tile clips: the shader
+cuts them in the game's pixels (`v_screen`). In 0.3.0 both were wrong: pause > Options showed the
+pause menu's text through it, and the command list showed a fifth row over its footer.
+
 **Negative result.** With the view open, the scripted fight does not play out as without it (same clock
 and frame count, other moves). Read as the effects drawing more random numbers when more of them are visible; not proven.
 

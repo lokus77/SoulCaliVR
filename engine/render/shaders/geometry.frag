@@ -28,13 +28,21 @@ layout(location = 0) in vec4 v_base;
 layout(location = 1) in vec4 v_offset;
 layout(location = 2) in vec3 v_uv;
 layout(location = 3) in float v_fog;
+layout(location = 4) flat in float v_layer;
+layout(location = 5) in vec2 v_screen;
 
 layout(location = 0) out vec4 o_colour;
 
 void main() {
-    if ((push.mode & 512) != 0 && gl_FragCoord.x >= push.clip.x && gl_FragCoord.x < push.clip.z &&
-        gl_FragCoord.y >= push.clip.y && gl_FragCoord.y < push.clip.w)
-        discard;
+    // User tile clip: bit 9 draws only outside the rectangle, bit 12 only inside. Immersive: the
+    // rectangle is in the game's pixels, as the eye sees the panel from elsewhere.
+    if ((push.mode & (512 | 4096)) != 0) {
+        const vec2 at = (push.mode & 1024) != 0 ? v_screen : gl_FragCoord.xy;
+        const bool inside = at.x >= push.clip.x && at.x < push.clip.z && at.y >= push.clip.y &&
+                            at.y < push.clip.w;
+        if (inside == ((push.mode & 512) != 0))
+            discard;
+    }
     const float inv_w = v_uv.z;
     vec4 base = v_base / inv_w;
     vec4 offset_colour = v_offset / inv_w;
@@ -88,7 +96,11 @@ void main() {
 
     o_colour = clamp(colour, 0.0, 1.0);
 
-    // Immersive: the depth from the eye, not from the camera the list was made with.
-    const float w = 100000.0 * inv_w * ((push.mode & 1024) != 0 ? gl_FragCoord.w : 1.0);
-    gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
+    // Immersive: the depth from the eye, not from the camera the list was made with, in the lower
+    // part of the range (0.62 is 3 cm away). The HUD, menus and fades have the rest to themselves:
+    // their layers reach the very top of it, so there is no room to just move them nearer.
+    const bool world = (push.mode & 1024) != 0, front = (push.mode & 2048) != 0;
+    const float w = 100000.0 * (front ? v_layer : world ? inv_w * gl_FragCoord.w : inv_w);
+    const float depth = log2(1.0 + max(w, -0.999999)) / 34.0;
+    gl_FragDepth = front ? 0.64 + 0.36 * min(depth, 1.0) : world ? min(depth, 0.62) : depth;
 }
